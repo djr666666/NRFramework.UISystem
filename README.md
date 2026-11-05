@@ -283,7 +283,7 @@ Game.Instance.uiRoots[UIPathConstants.Pnl_Main_UIlayer].uI
 
 ---
 
-## 🔌 换资源加载器（接 YooAsset / Addressables）
+## 🔌 换资源加载器（接 YooAsset / Unity AssetBundle）
 
 框架加载 panel/widget 预制体走 **`IUIResLoader` 接口（唯一入口，全异步）**。默认 `DefaultUIResLoader` 在编辑器用 `AssetDatabase` **同步加载 + 立即回调**（开箱即用，开发期无感）；**打包运行时必须换成你的加载器**，否则会打印错误、加载不到 UI。
 
@@ -292,37 +292,296 @@ Game.Instance.uiRoots[UIPathConstants.Pnl_Main_UIlayer].uI
 public interface IUIResLoader
 {
     // 按 path 异步加载预制体，完成回调 onLoaded(prefab)；失败回调 null。
-    // path 语义由实现决定：AssetDatabase=资产路径 / YooAsset=地址 / Resources=相对路径。
+    // path 语义由实现决定：AssetDatabase=资产路径 / YooAsset=地址 / AssetBundle=bundle名/资源名。
     void LoadPrefabAsync(string path, Action<GameObject> onLoaded);
 
-    // 释放（YooAsset 等按 handle 释放；Resources / AssetDatabase 版空实现即可）
+    // 面板 / widget 销毁时框架会自动调用。YooAsset、AssetBundle 必须在这里释放句柄；
+    // Resources / AssetDatabase 版空实现即可。
     void ReleasePrefab(string path);
 }
 ```
 
 实现接口 + 启动前注入一行即可，**不用改框架源码**：
 ```csharp
+UIRes.Loader = new YooUIResLoader();          // 或 new AssetBundleUIResLoader(this);
+Game.Instance.Init();
+```
+
+写实现时有三条必须守住：
+
+1. **`ReleasePrefab` 不能留空。** 框架在 `ClosePanel`（关闭动画播完后）和 `DestroyPanel` 时会自动调用它。YooAsset / AssetBundle 不释放，句柄和 bundle 会常驻到进程结束。
+2. **同一个 path 可能被加载多次**（例如列表里 10 个 item 共用一个 widget prefab）。必须自己做引用计数：`Load` 时 +1，`Release` 时 -1，减到 0 才真正释放。直接 `Dictionary<path, handle>` 一 Release 就把别人还在用的资源抽走。
+3. **加载失败时框架不会调 `ReleasePrefab`。** `LoadPrefabAsync` 回调了 `null` 之后，失败的那次 handle 必须在 loader 内部自己释放，否则路径配错一次就漏一个。
+
+> `path` 就是你 `UIPathConstants` 里的路径/地址 —— 怎么解释由你的 loader 定。
+> GGame 启动预制体是单独用 `Resources.Load("GGame")` 加载的（见「GGame 约定」），是启动地基、**不走这个 loader**。
+> 下面两份示例复制到**你的游戏工程**里用，不要放进本框架包（包里不能引用 YooAsset）。API 按 YooAsset 2.x / Unity 2021.3 来写，版本有差异时对照官方文档改方法名即可。
+
+### 示例 A：YooAsset
+
+`path` = YooAsset 的定位地址（location），跟你 `UIPathConstants` 里填的一致。
+```csharp
 using System;
+using System.Collections.Generic;
 using UnityEngine;
+using YooAsset;
 using NRFramework;
 
 public class YooUIResLoader : IUIResLoader
 {
-    public void LoadPrefabAsync(string path, Action<GameObject> onLoaded)
+    private class Entry
     {
-        var handle = YooAssets.LoadAssetAsync<GameObject>(path);
-        handle.Completed += h => onLoaded?.Invoke(h.AssetObject as GameObject);
+        public AssetHandle Handle;
+        public int RefCount;                                  // 成功加载且尚未 Release 的次数
+        public readonly List<Action<GameObject>> Waiters = new List<Action<GameObject>>();
     }
 
-    public void ReleasePrefab(string path) { /* 你的 handle 释放逻辑 */ }
+    private readonly Dictionary<string, Entry> _map = new Dictionary<string, Entry>();
+
+    public void LoadPrefabAsync(string path, Action<GameObject> onLoaded)
+    {
+        if (_map.TryGetValue(path, out var exist))
+        {
+            // 已经在手里：加引用，立刻回调（多个 widget 共用同一 prefab 走这里）
+            if (exist.Handle != null && exist.Handle.IsValid && exist.Handle.Status == EOperationStatus.Succeed)
+            {
+                exist.RefCount++;
+                onLoaded?.Invoke(exist.Handle.AssetObject as GameObject);
+                return;
+            }
+            // 第一次还在飞：排队，等它完成一起回调
+            exist.Waiters.Add(onLoaded);
+            return;
+        }
+
+        var handle = YooAssets.LoadAssetAsync<GameObject>(path);
+        var entry = new Entry { Handle = handle };
+        entry.Waiters.Add(onLoaded);
+        _map[path] = entry;
+
+        handle.Completed += h =>
+        {
+            if (!_map.TryGetValue(path, out var e) || e.Handle != h) return;
+
+            if (h.Status != EOperationStatus.Succeed)
+            {
+                // 失败：框架不会再调 ReleasePrefab，必须自己把 handle 放掉
+                Debug.LogError($"[YooUIResLoader] 加载失败 path={path} {h.LastError}");
+                h.Release();
+                _map.Remove(path);
+                foreach (var cb in e.Waiters) cb?.Invoke(null);
+                return;
+            }
+
+            e.RefCount = e.Waiters.Count;
+            var prefab = h.AssetObject as GameObject;
+            var cbs = e.Waiters;
+            e.Waiters.Clear();
+            foreach (var cb in cbs) cb?.Invoke(prefab);
+        };
+    }
+
+    public void ReleasePrefab(string path)
+    {
+        if (!_map.TryGetValue(path, out var entry))
+        {
+            Debug.LogWarning($"[YooUIResLoader] ReleasePrefab 找不到 {path}（加载失败时已自释放，或重复释放）");
+            return;
+        }
+        if (entry.Waiters.Count > 0) return;   // 还在加载中，等 Completed 再释放（框架正常不会走到这）
+
+        entry.RefCount--;
+        if (entry.RefCount > 0) return;
+
+        if (entry.Handle != null && entry.Handle.IsValid)
+            entry.Handle.Release();
+        _map.Remove(path);
+    }
 }
 
-// 启动入口，Init 之前注入：
+// 启动入口：YooAsset 自身初始化完成之后、Game.Init 之前
 UIRes.Loader = new YooUIResLoader();
 Game.Instance.Init();
 ```
-> `path` 就是你 `UIPathConstants` 里的路径/地址 —— 怎么解释由你的 loader 定（YooAsset 地址 / Resources 相对路径都行）。
-> GGame 启动预制体是单独用 `Resources.Load("GGame")` 加载的（见「GGame 约定」），是启动地基、**不走这个 loader**。
+
+### 示例 B：Unity 自带 AssetBundle
+
+`path` 约定为 `bundle名/资源名`，例如 `ui/Ui_TEST_1`。bundle 文件放在 `StreamingAssets/` 下，文件名 = bundle 名。接入时把 `UIPathConstants` 里的路径改成这个格式（或改下面的 `Parse` 适配你现有路径）。
+
+> Android 上 `StreamingAssets` 在 apk 里压缩过，`LoadFromFile` 读不到，要换成 `UnityWebRequestAssetBundle`。下面示例以 PC / 编辑器的 `LoadFromFileAsync` 为主。
+```csharp
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine;
+using NRFramework;
+
+public class AssetBundleUIResLoader : IUIResLoader
+{
+    private class BundleEntry
+    {
+        public AssetBundle Bundle;
+        public int RefCount;
+        public AssetBundleCreateRequest Request;
+        public readonly List<Action<AssetBundle>> Waiters = new List<Action<AssetBundle>>();
+    }
+
+    private class AssetEntry
+    {
+        public GameObject Prefab;
+        public int RefCount;
+        public string BundleName;
+        public readonly List<Action<GameObject>> Waiters = new List<Action<GameObject>>();
+    }
+
+    private readonly MonoBehaviour _runner;                   // 用来跑协程，挂到启动物体上把 this 传进来
+    private readonly string _root;                            // bundle 所在目录
+    private readonly Dictionary<string, BundleEntry> _bundles = new Dictionary<string, BundleEntry>();
+    private readonly Dictionary<string, AssetEntry> _assets = new Dictionary<string, AssetEntry>();
+
+    public AssetBundleUIResLoader(MonoBehaviour runner, string bundleRoot = null)
+    {
+        _runner = runner;
+        _root = string.IsNullOrEmpty(bundleRoot) ? Application.streamingAssetsPath : bundleRoot;
+    }
+
+    public void LoadPrefabAsync(string path, Action<GameObject> onLoaded)
+    {
+        Parse(path, out string bundleName, out string assetName);
+
+        if (_assets.TryGetValue(path, out var exist) && exist.Prefab != null)
+        {
+            exist.RefCount++;
+            _bundles[exist.BundleName].RefCount++;
+            onLoaded?.Invoke(exist.Prefab);
+            return;
+        }
+        if (exist != null && exist.Waiters.Count > 0)
+        {
+            exist.Waiters.Add(onLoaded);
+            return;
+        }
+
+        var asset = new AssetEntry { BundleName = bundleName };
+        asset.Waiters.Add(onLoaded);
+        _assets[path] = asset;
+
+        LoadBundle(bundleName, bundle =>
+        {
+            if (bundle == null)
+            {
+                FinishAsset(path, null);
+                return;
+            }
+            _runner.StartCoroutine(LoadAssetCo(path, bundle, assetName));
+        });
+    }
+
+    public void ReleasePrefab(string path)
+    {
+        if (!_assets.TryGetValue(path, out var asset))
+        {
+            Debug.LogWarning($"[AssetBundleUIResLoader] ReleasePrefab 找不到 {path}");
+            return;
+        }
+        if (asset.Waiters.Count > 0) return;
+
+        asset.RefCount--;
+        ReleaseBundle(asset.BundleName);
+        if (asset.RefCount > 0) return;
+        _assets.Remove(path);
+    }
+
+    private void LoadBundle(string bundleName, Action<AssetBundle> onLoaded)
+    {
+        if (_bundles.TryGetValue(bundleName, out var exist))
+        {
+            if (exist.Bundle != null)
+            {
+                exist.RefCount++;
+                onLoaded?.Invoke(exist.Bundle);
+                return;
+            }
+            exist.Waiters.Add(onLoaded);
+            return;
+        }
+
+        var req = AssetBundle.LoadFromFileAsync($"{_root}/{bundleName}");
+        var entry = new BundleEntry { Request = req };
+        entry.Waiters.Add(onLoaded);
+        _bundles[bundleName] = entry;
+        _runner.StartCoroutine(LoadBundleCo(bundleName, req));
+    }
+
+    private IEnumerator LoadBundleCo(string bundleName, AssetBundleCreateRequest req)
+    {
+        yield return req;
+        var entry = _bundles[bundleName];
+        entry.Request = null;
+        entry.Bundle = req.assetBundle;
+        if (entry.Bundle == null)
+        {
+            Debug.LogError($"[AssetBundleUIResLoader] bundle 加载失败 {bundleName}");
+            _bundles.Remove(bundleName);
+            foreach (var cb in entry.Waiters) cb?.Invoke(null);
+            yield break;
+        }
+        entry.RefCount = entry.Waiters.Count;
+        var cbs = entry.Waiters;
+        entry.Waiters.Clear();
+        foreach (var cb in cbs) cb?.Invoke(entry.Bundle);
+    }
+
+    private IEnumerator LoadAssetCo(string path, AssetBundle bundle, string assetName)
+    {
+        var req = bundle.LoadAssetAsync<GameObject>(assetName);
+        yield return req;
+        FinishAsset(path, req.asset as GameObject);
+    }
+
+    private void FinishAsset(string path, GameObject prefab)
+    {
+        if (!_assets.TryGetValue(path, out var asset)) return;
+        var cbs = asset.Waiters;
+        asset.Waiters.Clear();
+
+        if (prefab == null)
+        {
+            // 失败：框架不会调 ReleasePrefab，把刚才 LoadBundle 加上的那次引用退掉
+            ReleaseBundle(asset.BundleName);
+            _assets.Remove(path);
+            foreach (var cb in cbs) cb?.Invoke(null);
+            return;
+        }
+
+        asset.Prefab = prefab;
+        asset.RefCount = cbs.Count;
+        foreach (var cb in cbs) cb?.Invoke(prefab);
+    }
+
+    private void ReleaseBundle(string bundleName)
+    {
+        if (!_bundles.TryGetValue(bundleName, out var entry)) return;
+        entry.RefCount--;
+        if (entry.RefCount > 0) return;
+        if (entry.Bundle != null) entry.Bundle.Unload(false);   // false：已实例化的界面不受影响
+        _bundles.Remove(bundleName);
+    }
+
+    // path = "bundle名/资源名"。想沿用 Assets/Prefabs/xxx.prefab 这种路径，改这里做映射即可。
+    private static void Parse(string path, out string bundleName, out string assetName)
+    {
+        int i = path.LastIndexOf('/');
+        if (i < 0) { bundleName = path; assetName = path; return; }
+        bundleName = path.Substring(0, i);
+        assetName = path.Substring(i + 1);
+    }
+}
+
+// 启动入口：把挂在启动物体上的 MonoBehaviour 传进去（用来跑协程）
+UIRes.Loader = new AssetBundleUIResLoader(this);
+Game.Instance.Init();
+```
 
 ---
 
@@ -341,8 +600,9 @@ void Start()   // 游戏启动入口，这几步的顺序很重要
     // await InitYooAsset();
 
     // ② 注入资源加载器（不写 = 默认编辑器 AssetDatabase，编辑器测试够用；
-    //    打包 or 换 YooAsset 必须设，写法见上方「换资源加载器」节）
-    // UIRes.Loader = new YourUIResLoader();
+    //    打包必须设。YooAsset / Unity AssetBundle 的完整写法见上方「换资源加载器」）
+    // UIRes.Loader = new YooUIResLoader();
+    // UIRes.Loader = new AssetBundleUIResLoader(this);
 
     // ③ 初始化 UI 框架：出 GGame 地基（Resources.Load）+ 读 UILayerConfig 建各层 UIRoot
     Game.Instance.Init();
