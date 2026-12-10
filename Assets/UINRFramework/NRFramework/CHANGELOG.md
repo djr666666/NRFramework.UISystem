@@ -15,6 +15,7 @@
 
 - `UIPathDictionary` / `UILayerDictionary` 保留不动，老代码不受影响；新代码建议改用 `UIInfoDictionary`。
 - README 的 `OpenUI_Local<T>` 示例改为传 `info.order`。**原来的写法没传 sortingOrder**，走的是运行时自动发号，UI 管理器里排好的序号到不了 Canvas 上。
+- 示例工程 `Assets/Main.cs` 补齐四个可直接运行的封装：`OpenUI_Local<T>` / `CloseUI_Local<T>`（按类型）、`OpenUI_ById` / `CloseUI_ById`（按跳转ID）。按 ID 开那条路的反射只用来定泛型参数 `T`，定完就转交给 `OpenUI_Local<T>`；按 ID 关则完全不用反射（`ClosePanel` 有收字符串 `panelId` 的重载）。
 
 ## [1.1.0] - 2026-12-10
 

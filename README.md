@@ -741,47 +741,62 @@ OpenUI_Local<Pnl_Main_Temp>(p => p.Init(/* ... */));
 
 策划在表里配一个 ID 就能跳任意界面，适合**红点、公告跳转、新手引导指向、活动入口**这类场景。
 
-代价是**要反射**：ID 只能查到数据，查不到 `Pnl_Main_Temp` 这个类型，而 `CreatePanelAsync<T>` 是泛型方法，
-必须先把类型找回来。
+代价是**要反射**：ID 只能查到数据，查不到 `Pnl_Main_Temp` 这个类型，而 `CreatePanelAsync<T>` 是泛型方法。
+不过反射只用来把泛型参数 `T` 定出来，定完就转交给上面的 `OpenUI_Local<T>`，不用另写一套开面板逻辑。
 
 ```csharp
-// 跳转ID → 开界面。类名约定 = 预制体名 + "_Temp"。
-public static void OpenUI_ById(int jumpId)
+// 反射只做一件事：把 T 定出来。缓存 MethodInfo —— GetMethod 每次都要扫一遍成员表，
+// 引导、红点这种地方会频繁调。
+private static MethodInfo sOpenGeneric;
+
+/// 按跳转ID 开面板。类名约定 = 预制体名 + "_Temp"。
+/// 回调只能给到 UIPanel —— 编译期手上只有一个 int，拿不到具体类型。
+public static void OpenUI_ById(int jumpId, Action<UIPanel> onOpened = null)
 {
     if (!UIPathConstants.UIInfoByJumpId.TryGetValue(jumpId, out var info))
     {
         Debug.LogError($"[UI] 跳转ID {jumpId} 查不到界面，检查策划表或重新生成路径常量");
+        onOpened?.Invoke(null);
         return;
     }
 
     // 面板逻辑类和调用方在同一个程序集时这样找得到；分了程序集要带程序集名，
     // 或者自己维护一张 名字 → Type 的表
     var type = Type.GetType(info.name + "_Temp");
-    if (type == null)
+    if (type == null || !typeof(UIPanel).IsAssignableFrom(type))
     {
-        Debug.LogError($"[UI] 找不到类型 {info.name}_Temp（类名没按约定？被 IL2CPP 裁剪了？）");
+        Debug.LogError($"[UI] 找不到类型 {info.name}_Temp（类名没按约定？IL2CPP 裁剪了？）");
+        onOpened?.Invoke(null);
         return;
     }
 
-    var uiroot = Game.Instance.uiRoots[info.layer];
+    sOpenGeneric = sOpenGeneric ?? typeof(Main).GetMethod(nameof(OpenUIByIdImpl),
+        BindingFlags.NonPublic | BindingFlags.Static);
+    sOpenGeneric.MakeGenericMethod(type).Invoke(null, new object[] { onOpened });
+}
 
-    // 要的是 CreatePanelAsync<T>(string panelId, string path, int sortingOrder, Action<bool,T> cb)。
-    // 回调类型是 Action<bool,T>（带方法自己的泛型参数），所以不能用 GetMethod(name, types) 按类型匹配，
-    // 只能先筛出泛型定义再 MakeGenericMethod。
-    var method = typeof(UIRoot).GetMethods()
-        .First(m => m.Name == nameof(UIRoot.CreatePanelAsync)
-                 && m.IsGenericMethodDefinition
-                 && m.GetParameters().Length == 4
-                 && m.GetParameters()[2].ParameterType == typeof(int));
+// 桥接：把 Action<UIPanel> 包成 OpenUI_Local 要的 Action<T>
+private static void OpenUIByIdImpl<T>(Action<UIPanel> onOpened) where T : UIPanel
+{
+    OpenUI_Local<T>(panel => onOpened?.Invoke(panel));
+}
 
-    // 回调传 null 就行；要在回调里做事的话，得按 Action<bool, 具体类型> 构造一个委托
-    method.MakeGenericMethod(type)
-          .Invoke(uiroot.uI, new object[] { type.Name, info.path, info.order, null });
+/// 按跳转ID 关面板。这边不用反射：ClosePanel 有收字符串 panelId 的非泛型重载，
+/// 而 panelId 就是类名，等于预制体名 + "_Temp"。
+public static void CloseUI_ById(int jumpId)
+{
+    if (!UIPathConstants.UIInfoByJumpId.TryGetValue(jumpId, out var info)) { return; }
+    Game.Instance.uiRoots[info.layer].uI.ClosePanel(info.name + "_Temp");
 }
 
 // 调用：
 OpenUI_ById(10000);
+OpenUI_ById(10000, p => Debug.Log($"开好了 {p.panelId}"));
 ```
+
+> 别去直接反射 `CreatePanelAsync<T>`。它的回调是 `Action<bool, T>`，带方法自己的泛型参数，
+> `GetMethod(name, types)` 按参数类型匹配是找不到的，还得自己构造委托才能在回调里做事。
+> 转交给 `OpenUI_Local<T>` 要省事得多。
 
 > **IL2CPP 注意**：`Type.GetType` 找的类如果代码里没被直接引用过，可能被裁剪掉。
 > 给这些面板类加 `[UnityEngine.Scripting.Preserve]`，或在 `link.xml` 里保住所在程序集。
@@ -790,6 +805,7 @@ OpenUI_ById(10000);
 
 > 两种方式产出的面板完全一样，区别只在"界面是代码写死的还是数据配的"。
 > **只有 B 需要反射**，所以如果你的项目没有数据驱动跳转的需求，用 A 就够了。
+> 这两套方法在示例工程的 `Assets/Main.cs` 里有完整可运行的版本。
 
 **关闭 / 显隐 / 判断是否打开**——这三个操作的都是**已经加载进内存的面板**（查字典、`SetActive`、`Destroy`），
 不涉及资源加载，所以**都是同步的，不需要回调**。取层级 / uiroot 的写法和 `OpenUI_Local` 完全一致：
