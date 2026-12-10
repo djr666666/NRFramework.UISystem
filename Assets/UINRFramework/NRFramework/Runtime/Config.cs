@@ -29,9 +29,11 @@ namespace NRFramework
 
         /// <summary>
         /// UIPanel 默认厚度（普通默认值，非硬约束）。
-        /// 含义：本面板之上预留多少个 sortingOrder 空位给界面内部使用；下一个面板的 order = 本面板 order + thickness + 1。
-        /// 即每个面板实际占用 thickness + 1 个号，所以一层能同时打开的面板数 ≈ 该层 order 区间宽度 / (thickness + 1)。
+        /// 含义：本面板之上预留多少个 sortingOrder 空位给界面内部使用；面板实际占住闭区间 [order, order + thickness]，
+        /// 下一个面板的 order = 本面板 order + thickness + 1。所以一层能同时打开的面板数 ≈ 该层 order 区间宽度 / (thickness + 1)。
+        /// 默认 0 表示只占 order 自己 —— 界面内部真要分层时再按需调大，避免无脑预留把层级区间吃光。
+        /// 本常量只在 UIPanelBehaviour.Reset() 里用，即只影响【新挂上组件】的预制体；已存过厚度的预制体不受影响。
         /// </summary>
-        public const int kDefaultPanelThickness = 5;
+        public const int kDefaultPanelThickness = 0;
     }
 }

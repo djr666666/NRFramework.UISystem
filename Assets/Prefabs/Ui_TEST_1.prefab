@@ -439,7 +439,7 @@ MonoBehaviour:
   m_BgClickEventType: 1
   m_GetFocusType: 1
   m_EscPressEventType: 1
-  m_Thickness: 10
+  m_Thickness: 0
   m_OpenAnimPlayMode: 0
   m_CloseAnimPlayMode: 0
 --- !u!1 &2356818993374022936

@@ -34,21 +34,26 @@ namespace NRFramework
         }
 #endif
 
-        /// <summary>内置默认 12 层：名 / order / 中文名 / 颜色 全与原框架一致，保证不配 SO 时行为不变、层级 id 兼容。</summary>
+        /// <summary>
+        /// 内置默认 12 层。区间宽度：三个世界层各 200，其余各 500。
+        /// 之所以给这么宽 —— 每个面板实际占 thickness + 1 个号，一层能同时存在的面板数 ≈ 区间宽度 / (thickness + 1)。
+        /// 原来的 50 / 100 在弹窗层很容易被塞满，而 sortingOrder 是 int，号段留宽不花任何运行时代价。
+        /// 世界层放的是血条、地面标记这类跟随物体的 UI，数量多但层内不需要再细分，200 足够。
+        /// </summary>
         public static List<Layer> Default() => new List<Layer>
         {
-            new Layer { name="WorldScene",   startOrder=0,   endOrder=49,  displayName="世界场景层", color=new Color(0.30f,0.72f,0.65f) },
-            new Layer { name="WorldObject",  startOrder=50,  endOrder=99,  displayName="世界物体层", color=new Color(0.40f,0.60f,0.85f) },
-            new Layer { name="WorldEffect",  startOrder=100, endOrder=149, displayName="世界特效层", color=new Color(0.55f,0.75f,0.40f) },
-            new Layer { name="DragLayer",    startOrder=150, endOrder=199, displayName="拖拽层",     color=new Color(0.60f,0.60f,0.66f) },
-            new Layer { name="MainLayer",    startOrder=200, endOrder=249, displayName="主界面层",   color=new Color(0.29f,0.62f,1.00f) },
-            new Layer { name="ScreenLayer",  startOrder=250, endOrder=349, displayName="全屏界面层", color=new Color(0.18f,0.83f,0.75f) },
-            new Layer { name="ModalLayer",   startOrder=350, endOrder=449, displayName="模态弹窗层", color=new Color(0.65f,0.55f,0.98f) },
-            new Layer { name="PopLayer",     startOrder=450, endOrder=549, displayName="普通弹窗层", color=new Color(0.97f,0.47f,0.73f) },
-            new Layer { name="GuideLayer",   startOrder=550, endOrder=649, displayName="新手引导层", color=new Color(0.22f,0.77f,0.81f) },
-            new Layer { name="TopLayer",     startOrder=650, endOrder=749, displayName="顶层通知",   color=new Color(0.49f,0.55f,1.00f) },
-            new Layer { name="LoadingLayer", startOrder=750, endOrder=849, displayName="加载界面层", color=new Color(0.94f,0.53f,0.24f) },
-            new Layer { name="CursorLayer",  startOrder=850, endOrder=949, displayName="鼠标光标层", color=new Color(0.55f,0.58f,0.62f) },
+            new Layer { name="WorldScene",   startOrder=0,    endOrder=199,  displayName="世界场景层", color=new Color(0.30f,0.72f,0.65f) },
+            new Layer { name="WorldObject",  startOrder=200,  endOrder=399,  displayName="世界物体层", color=new Color(0.40f,0.60f,0.85f) },
+            new Layer { name="WorldEffect",  startOrder=400,  endOrder=599,  displayName="世界特效层", color=new Color(0.55f,0.75f,0.40f) },
+            new Layer { name="DragLayer",    startOrder=600,  endOrder=1099, displayName="拖拽层",     color=new Color(0.60f,0.60f,0.66f) },
+            new Layer { name="MainLayer",    startOrder=1100, endOrder=1599, displayName="主界面层",   color=new Color(0.29f,0.62f,1.00f) },
+            new Layer { name="ScreenLayer",  startOrder=1600, endOrder=2099, displayName="全屏界面层", color=new Color(0.18f,0.83f,0.75f) },
+            new Layer { name="ModalLayer",   startOrder=2100, endOrder=2599, displayName="模态弹窗层", color=new Color(0.65f,0.55f,0.98f) },
+            new Layer { name="PopLayer",     startOrder=2600, endOrder=3099, displayName="普通弹窗层", color=new Color(0.97f,0.47f,0.73f) },
+            new Layer { name="GuideLayer",   startOrder=3100, endOrder=3599, displayName="新手引导层", color=new Color(0.22f,0.77f,0.81f) },
+            new Layer { name="TopLayer",     startOrder=3600, endOrder=4099, displayName="顶层通知",   color=new Color(0.49f,0.55f,1.00f) },
+            new Layer { name="LoadingLayer", startOrder=4100, endOrder=4599, displayName="加载界面层", color=new Color(0.94f,0.53f,0.24f) },
+            new Layer { name="CursorLayer",  startOrder=4600, endOrder=5099, displayName="鼠标光标层", color=new Color(0.55f,0.58f,0.62f) },
         };
     }
 }

@@ -121,7 +121,9 @@ namespace NRFramework
             }
             EditorGUI.indentLevel--;
 
-            m_ThicknessSP.intValue = EditorGUILayout.IntField(kThicknessLabel, m_ThicknessSP.intValue);
+            //夹下限 0：负厚度会让排序算法里的 shift(= thickness + 1) 变成 0 或负数，
+            //挤位就不是往后让而是原地重叠，且不报错、只会悄悄串层。
+            m_ThicknessSP.intValue = Mathf.Max(0, EditorGUILayout.IntField(kThicknessLabel, m_ThicknessSP.intValue));
 
             //这两个下拉框【始终可选】。以前在没有 Animator 时整个置灰成 NoValidAnimator，
             //会让人误以为「没挂 Animator 就不能有动画」——实际上重写 PlayOpenAnim/PlayCloseAnim

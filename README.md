@@ -20,6 +20,7 @@
 
 **▸ 新增功能**
 - **UI 管理器编辑器**：扫描 / 索引 / 管理所有界面，初始化 UI 预制体节点，并做 **批次(估 & 实测) / 内存 / RaycastTarget 三项体检**。
+- **面板叠放顺序可视化管理**：同层拖动 / ▲▼ 排序，`sortingOrder` 全自动推导，厚度双向同步到预制体，越界与抢号标红；生成常量时一并产出 `_Order` / `_Thickness` / `_JumpId`。
 - **多个 cloneWidget 动态加载生成**。
 - **商业化功能接口**。
 - **代码定位 + 改名刷新**：一键定位到界面代码；改预制体名字自动刷新对应脚本名字，代码复用。
@@ -53,7 +54,7 @@ https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework
 ```json
 "com.nrframework.uisystem": "https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework"
 ```
-指定版本用 tag：`…NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.0.12`
+指定版本用 tag：`…NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.1.0`
 
 > **前提**：本机装了 **Git**（UPM 拉 git 包依赖系统 git，没装会报 `Cannot find git`）。资源加载默认走编辑器 AssetDatabase 即可跑，**YooAsset 是可选项**，上线 / 打包前再按需接（见「换资源加载器」）。
 >
@@ -101,20 +102,22 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在使用方**某
 
 | 层级 | id（下标） | 用途 | sortingOrder 段 |
 |---|---|---|---|
-| WorldScene | 0 | 场景UI：地图标记、地面特效 | 0–49 |
-| WorldObject | 1 | 物体UI：血条、名字、NPC标识 | 50–99 |
-| WorldEffect | 2 | 特效UI：伤害数字、BUFF图标 | 100–149 |
-| DragLayer | 3 | 拖拽层 | 150–199 |
-| MainLayer | 4 | 主界面 HUD | 200–249 |
-| ScreenLayer | 5 | 全屏功能界面 | 250–349 |
-| ModalLayer | 6 | 模态对话框 | 350–449 |
-| PopLayer | 7 | 普通弹窗 | 450–549 |
-| GuideLayer | 8 | 新手引导 | 550–649 |
-| TopLayer | 9 | 飘字/公告 | 650–749 |
-| LoadingLayer | 10 | 加载界面 | 750–849 |
-| CursorLayer | 11 | 鼠标/手势 | 850–949 |
+| WorldScene | 0 | 场景UI：地图标记、地面特效 | 0–199 |
+| WorldObject | 1 | 物体UI：血条、名字、NPC标识 | 200–399 |
+| WorldEffect | 2 | 特效UI：伤害数字、BUFF图标 | 400–599 |
+| DragLayer | 3 | 拖拽层 | 600–1099 |
+| MainLayer | 4 | 主界面 HUD | 1100–1599 |
+| ScreenLayer | 5 | 全屏功能界面 | 1600–2099 |
+| ModalLayer | 6 | 模态对话框 | 2100–2599 |
+| PopLayer | 7 | 普通弹窗 | 2600–3099 |
+| GuideLayer | 8 | 新手引导 | 3100–3599 |
+| TopLayer | 9 | 飘字/公告 | 3600–4099 |
+| LoadingLayer | 10 | 加载界面 | 4100–4599 |
+| CursorLayer | 11 | 鼠标/手势 | 4600–5099 |
 
-> 同层内多个面板会自动按 sortingOrder 递增叠放，无需手填。
+> 三个世界层各 200 个号，其余各 500。面板实际占 `thickness + 1` 个号，所以一层能同时存在的面板数 ≈ 区间宽度 ÷ (thickness + 1)。`sortingOrder` 是 int，号段留宽不花任何运行时代价。
+
+> 同层内多个面板的 sortingOrder 由 UI 管理器自动排，无需手填，详见「序号与厚度」一节。
 
 ---
 
@@ -147,7 +150,9 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在使用方**某
 | **层级:** 开关 + 下拉 | 勾上后只显示选中的那一层 |
 | **仅激活** | 只显示勾了激活的项 |
 | **隐藏空层** | 收起没有内容的层，列表更聚焦 |
-| 📋 **操作** | 下拉菜单：全部激活/全部禁用/重置层级/自动排序/展开所有层 |
+| 📋 **操作** | 下拉菜单：全部激活 / 全部禁用 / 重置层级 / 显示所有层级 |
+
+> 窗口左侧是页签栏：**UI**（本节讲的全部内容）和**导出策划表**（开发中）。
 
 ---
 
@@ -180,14 +185,19 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在使用方**某
 ---
 
 ### 六、每行元素详解
-一行 = 一个 UI 预制体：
+一行 = 一个 UI 预制体，**占两行显示**：上面一行是可操作的配置 + 体检数据，下面一行是只读的跳转 ID 和完整路径。
 
 | 元素 | 说明 |
 |---|---|
-| ☑ 勾选 | 是否**激活**(参与生成常量)；未激活整行置灰 |
-| **名称**(可点) | 点一下在 Project 里选中定位；悬停看层级/路径 |
 | **左侧色条** | 该行所属层级的主题色（待确认=橙色）|
-| **层级** 下拉 | 改这个界面的层级(染层级色)|
+| **抓手**（三道横杠）| 按住拖动排序，松开在同层另一行上＝插到它前面；不能跨层拖 |
+| ▲ / ▼ | 在本层内上移 / 下移一格，序号自动重排 |
+| ☑ 勾选 | 是否**激活**(参与生成常量)；未激活整行置灰 |
+| **名称**(可点) | 点一下打开预制体；悬停看层级 / 序号 / 厚度 / 路径 |
+| **层级** 下拉 | 改这个界面的层级(染层级色)；换层会自动接到新层末尾 |
+| **序号**（只读）| 该面板根 Canvas 的 `sortingOrder`。厚度 > 0 时显示占用区间，如 `1103 - 1105` |
+| **厚度**（可改）| 面板内部预留几个 order。**改这里会直接写回预制体**，并重排本层 |
+| `ID: 10000` | **跳转 ID**，导出策划表时当主键。从 10000 起只增不减，怎么挪都不变 |
 | **路径**(淡蓝) | 可**鼠标划选 → Ctrl+C 复制** |
 | `~估N` / `实N` | **预估批次 / 运行时实测批次**(红绿灯着色，悬停看构成) |
 | `X.XM` | **纹理运行内存**(红绿灯) |
@@ -195,7 +205,35 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在使用方**某
 | **测** | Play 模式下实测该界面真实批次 |
 | 📁 / 🧊 / 🔍 | 系统文件夹定位 / 打开预制体编辑 / Project 选中 |
 
+> 序号或厚度整段**标红** = 这一行越出了本层区间、或者和另一个界面抢号。悬停看原因，这类项不会生成常量。
+
 > 📸 ![打开UI编辑器](Assets/Image/每行元素讲解.png)
+
+---
+
+### 六·五、序号与厚度（面板之间的上下关系）
+
+每个面板根 Canvas 的 `sortingOrder`（列表里的**序号**）决定谁盖在谁上面，**全工程共用这一条数轴**。
+层级只是把数轴切成互不重叠的段，所以「任意弹窗一定盖在任意主界面之上」是号段本身保证的，不需要运行时判断。
+
+**序号是算出来的，不用也不能手填。** 规则只有一条：同一层按先后顺序，从该层区间起点开始挨个排，
+每个面板占 `厚度 + 1` 个号。
+
+| 你要做的事 | 怎么做 |
+|---|---|
+| 改同层里两个界面的上下关系 | 拖抓手，或点 ▲ / ▼ |
+| 给面板内部留出 order（比如拖拽中的物品要盖住自己的格子，但不能盖到下一个面板）| 改**厚度** |
+| 换一个层 | 改**层级**下拉，自动接到新层末尾，旧层让出的号自动收回 |
+
+举例：某层三个界面，厚度分别是 0 / 2 / 0，排出来就是 `1100`、`1101–1103`、`1104`。
+**序号不连号不是漏号**，是被上一个界面的厚度占住了。
+
+任何一种改动（调序、改厚度、换层、新增、删除）之后，本层都会**整层重排**，所以列表里不会出现空洞或重叠。
+层级标题右边的**整理**按钮日常用不到，它是给「数据被外部改乱」用的 —— 比如有人直接在预制体 Inspector 里改了厚度，
+或者手工编辑过 `UIConfig.json`。（在预制体里改厚度后回到管理器窗口，也会自动回读并重排。）
+
+> **厚度存在预制体上**（`UIPanelBehaviour.thickness`），预制体是权威来源；管理器里改厚度会写回预制体。
+> 新挂 `UIPanelBehaviour` 的面板默认厚度为 **0**（只占自己一个号），界面内部真要分层时再按需调大。
 
 ---
 
@@ -235,12 +273,15 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在使用方**某
 
 ## 🔑 生成的路径常量（UIPathConstants）
 
-编辑器"生成路径常量"后，每个界面得到两个常量，直接喂给 `CreatePanelAsync`：
+编辑器"生成路径常量"后，每个界面得到 5 个常量，直接喂给 `CreatePanelAsync`：
 
 ```csharp
 // 生成物示例
-public const string Pnl_Main_UIPanel = "Assets/Project/Prefabs/Gui/Main/Pnl_Main.prefab";
-public const int    Pnl_Main_UIlayer = 4;   // MainLayer
+public const string Pnl_Main_UIPanel   = "Assets/Project/Prefabs/Gui/Main/Pnl_Main.prefab";
+public const int    Pnl_Main_UIlayer   = 4;      // MainLayer
+public const int    Pnl_Main_Order     = 1100;   // 根 Canvas 的 sortingOrder
+public const int    Pnl_Main_Thickness = 0;      // 面板内部预留的 order 个数
+public const int    Pnl_Main_JumpId    = 10000;  // 跳转 ID（策划表主键）
 
 // 用法：路径 + 层级 一起用，零手写字符串；异步回调拿实例
 Game.Instance.uiRoots[UIPathConstants.Pnl_Main_UIlayer].uI
@@ -249,7 +290,15 @@ Game.Instance.uiRoots[UIPathConstants.Pnl_Main_UIlayer].uI
         if (!ok) return;
         // panel 已创建并绑好组件，这里做初始化
     });
+
+// 想让管理器里配好的序号真正生效，用带 sortingOrder 的重载：
+Game.Instance.uiRoots[UIPathConstants.Pnl_Main_UIlayer].uI
+    .CreatePanelAsync<Pnl_Main_Temp>(nameof(Pnl_Main_Temp),
+        UIPathConstants.Pnl_Main_UIPanel, UIPathConstants.Pnl_Main_Order, (ok, panel) => { });
 ```
+
+> **越出本层区间、或者和别的界面抢号的界面不会生成常量**，生成时会在 Console 里逐条列出来。
+> 不传 `_Order` 的话面板仍按「打开顺序依次叠放」走运行时自动发号，管理器里排的序号不生效。
 还生成 `UIPathDictionary` / `UILayerDictionary` 供按名查。
 
 ---

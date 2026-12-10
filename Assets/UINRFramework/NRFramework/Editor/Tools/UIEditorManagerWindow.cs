@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+﻿#if UNITY_EDITOR
 using NRFramework;
 using System;
 using System.Collections.Generic;
@@ -22,8 +22,13 @@ public class UIEditorManagerWindow : EditorWindow
         public string fullFolderPath; // 完整文件夹路径
         public int uiLayer;           // UI层级(下标=层级id，对应 UILayerConfig.layers 的顺序)
         public bool isActive = true;  // 是否激活
-        public int sortOrder = 0;     // 排序值
+        public int sortOrder = 0;     // 【已废弃】旧的层内排序值，不是 Canvas 序号。configVersion<1 的文件迁移时丢弃，仅为能反序列化旧 json 而保留
         public bool layerConfirmed = true; // 层级是否已人工确认(false=新扫描自动识别的，进"待确认区")
+
+        // —— Canvas 序号 / 厚度 / 跳转ID ——
+        public int order;        // 根 Canvas 的 sortingOrder。本面板占住闭区间 [order, order + thickness]
+        public int thickness;    // 镜像预制体上 UIPanelBehaviour.thickness 的值；两边不一致时以预制体为准
+        public int jumpId;       // 跳转ID，从 10000 起只增不减。与 order 无关，拖动/改层级/改厚度都不动它
 
         // —— 静态体检(扫描时分析预制体，仅供参考；精确 DrawCall 需运行时测) ——
         public int graphicCount;   // 图形总数(Image/Text/RawImage/TMP)
@@ -65,11 +70,35 @@ public class UIEditorManagerWindow : EditorWindow
         CursorLayer = 11,      // 鼠标/手势
     }
 
+    /// <summary>
+    /// 【已废弃】每层的发号游标。序号改成按「先后顺序 + 厚度」现算之后就不需要记游标了。
+    /// 类型留着只为两件事：旧 json 里的这段能正常反序列化，以及存盘时写个空表让旧版本读得动。
+    /// </summary>
+    [System.Serializable]
+    public class UILayerAutoState
+    {
+        public int layerId;
+        public int nextAutoOrder;
+    }
+
     [System.Serializable]
     public class UIConfigData
     {
+        // 配置格式版本。0 = 还没有 order 字段的旧文件，读到 0 就走一次迁移。
+        // 不能靠"order 是不是 0"来判断：WorldScene 层的 startOrder 本来就是 0，合法的 order 也可能是 0。
+        // JsonUtility 对 json 里缺失的字段不赋值，所以旧文件读出来这里一定是 int 默认值 0。
+        public int configVersion;
+
         public List<UIItem> uiItems = new List<UIItem>();
         public List<string> scanPaths = new List<string>();
+        public List<UILayerAutoState> layerAutoStates = new List<UILayerAutoState>();
+        public int nextJumpId = kFirstJumpId;
+
+        // 导出策划表页的三项配置，跟着主配置一起存，下次打开照读
+        public string csvExportPath = "";
+        public int csvReservedRows = kDefaultCsvReservedRows;
+        public int csvReservedCols = kDefaultCsvReservedCols;
+
         public string exportTime;
         public int totalCount;
     }
@@ -99,12 +128,194 @@ public class UIEditorManagerWindow : EditorWindow
     private bool hideEmptyLayers = false; // 隐藏空层级，列表更聚焦
     private bool _dirty = false;          // 有未保存改动(改层级/激活但没点保存)
 
+    // —— 跳转ID（随 UIConfig.json 存读）——
+    private int nextJumpId = kFirstJumpId;
+
+    // —— 左侧页签 ——
+    private const int kPageUI = 0;
+    private const int kPageExport = 1;
+    private const float kTabBarWidth = 100f;
+    private const float kTabButtonHeight = 40f;
+    private int page = kPageUI;   // 不持久化：下次打开窗口仍停在 UI 页
+
+    // 第一行「界面名」那一列相对行左边的偏移。第二行的跳转ID 靠它对齐，
+    // 省得每次调了把手/箭头/开关的宽度还要回头手算这个数。
+    private float _nameColumnIndent = 100f;
+
+    // —— 拖动排序状态 ——
+    private const string kDragKey = "NRFramework.UIItem";
+    private UIItem _dragItem;         // 鼠标在把手上按下的那一行
+    private UIItem _dragHoverItem;    // 当前悬停的目标行（只用于画插入提示线）
+    private bool _dragHoverValid;     // 目标是否同层
+
+    // —— 导出策划表页的配置 ——
+    private string csvExportPath = "";
+    private int csvReservedRows = kDefaultCsvReservedRows;
+    private int csvReservedCols = kDefaultCsvReservedCols;
+
     // 标脏 + 刷新标题(*表示有未保存改动)
     void MarkDirty() { _dirty = true; if (this != null) titleContent.text = "UI管理器 *"; }
     void ClearDirty() { _dirty = false; if (this != null) titleContent.text = "UI管理器"; }
 
     // 展开状态
     private Dictionary<string, bool> layerFoldoutStates = new Dictionary<string, bool>();
+
+    // 列表行里「层级: / 序号 / 厚」这类小列的样式。
+    // EditorStyles.label 默认 UpperLeft，而行高被右侧 25px 的操作按钮撑开，文字会顶到行的最上沿，
+    // 和垂直居中的层级下拉、输入框错开半行。这里统一改成垂直居中。
+    // 懒加载：EditorStyles 只能在 OnGUI 期间访问，不能在字段初始化器里建。
+    private GUIStyle _rowTagStyle;
+    private GUIStyle RowTagStyle => _rowTagStyle ??=
+        new GUIStyle(EditorStyles.label) { alignment = TextAnchor.MiddleRight, fontSize = 13, padding = new RectOffset(0, 4, 0, 0) };
+
+    private GUIStyle _rowValueStyle;
+    private GUIStyle RowValueStyle => _rowValueStyle ??=
+        new GUIStyle(EditorStyles.boldLabel) { alignment = TextAnchor.MiddleLeft, padding = new RectOffset(0, 0, 0, 0) };
+
+    // 跳转ID 和界面名同字号（它俩是一对：名字标识界面，ID 是这个界面给策划的主键），
+    // 只压一点透明度，表示只读、不可编辑。
+    private GUIStyle _rowIdStyle;
+    private GUIStyle RowIdStyle => _rowIdStyle ??= new GUIStyle(EditorStyles.label)
+    {
+        alignment = TextAnchor.MiddleLeft,
+        fontSize = 14,
+        normal = { textColor = new Color(1f, 1f, 1f, 0.75f) },
+    };
+
+    private GUIStyle _rowNameStyle;
+    private GUIStyle RowNameStyle => _rowNameStyle ??=
+        new GUIStyle(EditorStyles.label) { alignment = TextAnchor.MiddleLeft, fontSize = 14 };
+
+    // 上移/下移的箭头按钮，和行等高的方块，手感和右侧那排操作按钮一致。
+    private GUIStyle _stepBtnStyle;
+    private GUIStyle StepBtnStyle => _stepBtnStyle ??= new GUIStyle(GUI.skin.button)
+    {
+        fontSize = 11,
+        fixedHeight = kRowCtrlHeight,
+        padding = new RectOffset(0, 0, 0, 0),
+        alignment = TextAnchor.MiddleCenter,
+    };
+
+    // 只读的序号。做成居中的"读数"样式，和旁边可编辑的厚度输入框在视觉上分开。
+    private GUIStyle _rowOrderStyle;
+    private GUIStyle RowOrderStyle => _rowOrderStyle ??=
+        new GUIStyle(EditorStyles.boldLabel) { alignment = TextAnchor.MiddleCenter, fontSize = 13 };
+
+    // 第二行的完整路径。和跳转ID 同字号 —— 它俩是同一行的同类信息，大小不一致会显得第二行是"附注"。
+    private GUIStyle _rowPathStyle;
+    private GUIStyle RowPathStyle => _rowPathStyle ??=
+        new GUIStyle(EditorStyles.label) { alignment = TextAnchor.MiddleLeft, fontSize = 14 };
+
+    // 右侧体检数据（估/实批次、内存、射线）。EditorStyles.miniLabel 又小又顶着行的上沿，
+    // 这里统一成居中、和行等高，让这几列看起来是一组读数而不是散落的小字。
+    private GUIStyle _rowStatStyle;
+    private GUIStyle RowStatStyle => _rowStatStyle ??=
+        new GUIStyle(EditorStyles.boldLabel) { alignment = TextAnchor.MiddleCenter, fontSize = 12 };
+
+    // —— 统一尺寸 ——
+    // EditorStyles.toolbar / toolbarButton 自带 fixedHeight(约 18~21)，不覆盖的话
+    // 外面写多大的 GUILayout.Height 都会被它压回去，这就是原来工具栏怎么调都偏矮的原因。
+    private const float kToolbarHeight = 34f;
+    private const float kRowCtrlHeight = 24f;       // 列表行内控件高（要能装下 13~14 号字）
+    private const float kSubRowHeight = 20f;        // 条目第二行（跳转ID + 完整路径）的高度
+    private const float kRowButtonSize = 24f;       // 列表行右侧图标按钮
+    private const float kBottomButtonHeight = 32f;
+
+    private GUIStyle _toolbarRowStyle;
+    private GUIStyle ToolbarRowStyle => _toolbarRowStyle ??=
+        new GUIStyle(EditorStyles.toolbar) { fixedHeight = kToolbarHeight };
+
+    private GUIStyle _toolbarBtnStyle;
+    private GUIStyle ToolbarBtnStyle => _toolbarBtnStyle ??=
+        new GUIStyle(EditorStyles.toolbarButton) { fontSize = 12, fixedHeight = kToolbarHeight };
+
+    private GUIStyle _toolbarDropStyle;
+    private GUIStyle ToolbarDropStyle => _toolbarDropStyle ??=
+        new GUIStyle(EditorStyles.toolbarDropDown) { fontSize = 12, fixedHeight = kToolbarHeight };
+
+    // 搜索框保持原生高度(约 22)。强行把 fixedHeight 拉到 44 会把它的九宫格背景拉变形、
+    // 放大镜图标和文字也会跑到顶边 —— 所以改成在工具栏高度里手动算一个居中的 Rect 来画。
+    private const float kSearchFieldHeight = 22f;
+
+    private GUIStyle _searchFieldStyle;
+    private GUIStyle SearchFieldStyle => _searchFieldStyle ??= new GUIStyle(EditorStyles.toolbarSearchField)
+    {
+        fontSize = 12,
+        fixedHeight = kSearchFieldHeight,
+        alignment = TextAnchor.MiddleLeft,
+    };
+
+    private GUIStyle _statBoldStyle;
+    private GUIStyle StatBoldStyle => _statBoldStyle ??=
+        new GUIStyle(EditorStyles.boldLabel) { fontSize = 12, alignment = TextAnchor.MiddleLeft };
+
+    private GUIStyle _statMiniStyle;
+    private GUIStyle StatMiniStyle => _statMiniStyle ??=
+        new GUIStyle(EditorStyles.label) { fontSize = 11, alignment = TextAnchor.MiddleLeft };
+
+    private GUIStyle _bigButtonStyle;
+    private GUIStyle BigButtonStyle => _bigButtonStyle ??=
+        new GUIStyle(GUI.skin.button) { fontSize = 13, fontStyle = FontStyle.Bold };
+
+    // 输入框和下拉框的默认样式自带 fixedHeight(≈18) 且文字靠上，
+    // 不覆盖的话给多高的 GUILayout.Height 都只是把控件撑高、文字还贴在顶边。
+    private GUIStyle _rowFieldStyle;
+    private GUIStyle RowFieldStyle => _rowFieldStyle ??= new GUIStyle(EditorStyles.numberField)
+    {
+        fontSize = 12,
+        fixedHeight = kRowCtrlHeight,
+        alignment = TextAnchor.MiddleCenter,
+    };
+
+    private GUIStyle _rowPopupStyle;
+    private GUIStyle RowPopupStyle => _rowPopupStyle ??= new GUIStyle(EditorStyles.popup)
+    {
+        fontSize = 12,
+        fixedHeight = kRowCtrlHeight,
+        alignment = TextAnchor.MiddleLeft,
+    };
+
+    // 左侧页签按钮。用 EditorStyles.toolbarButton 之类的小样式会显得很轻，
+    // 这是全窗口的主切换入口，做成大块厚按钮。
+    private GUIStyle _pageTabStyle;
+    private GUIStyle PageTabStyle => _pageTabStyle ??= new GUIStyle(GUI.skin.button)
+    {
+        fontSize = 13,
+        fontStyle = FontStyle.Bold,
+        alignment = TextAnchor.MiddleCenter,
+    };
+
+    // 拖动把手。原来是个淡到几乎看不见的 ≡，没人知道它能拖。
+    // 加上边框底纹 + 提亮，让它看起来像个「抓手」而不是装饰符号。
+    private GUIStyle _dragHandleStyle;
+    private GUIStyle DragHandleStyle => _dragHandleStyle ??= new GUIStyle(EditorStyles.helpBox)
+    {
+        alignment = TextAnchor.MiddleCenter,
+        fontSize = 13,
+        padding = new RectOffset(0, 0, 0, 0),
+        normal = { textColor = new Color(1f, 1f, 1f, 0.8f) },
+    };
+
+    // 层级标题条。加高是为了让 12 个层级之间有明显分段，不然一长串挤在一起很难扫。
+    private const float kLayerHeaderHeight = 36f;
+
+    private GUIStyle _layerHeaderStyle;
+    private GUIStyle LayerHeaderStyle => _layerHeaderStyle ??=
+        new GUIStyle(EditorStyles.toolbar) { fixedHeight = kLayerHeaderHeight };
+
+    // 层级标题条右侧的小按钮。不能用 toolbarButton：它自带 fixedHeight，会把自己撑成整条标题那么高。
+    private GUIStyle _layerBtnStyle;
+    private GUIStyle LayerBtnStyle => _layerBtnStyle ??=
+        new GUIStyle(GUI.skin.button) { fontSize = 12, fixedHeight = 26f };
+
+    private GUIStyle _layerFoldoutStyle;
+    private GUIStyle LayerFoldoutStyle => _layerFoldoutStyle ??= new GUIStyle(EditorStyles.foldout)
+    {
+        fontSize = 13,
+        fontStyle = FontStyle.Bold,
+        fixedHeight = kLayerHeaderHeight,
+        alignment = TextAnchor.MiddleLeft,
+    };
 
     // 所有层级下标(0..Count-1)：从 UILayerConfig 动态取，支持开发者增/减层
     private IEnumerable<int> allLayers => Enumerable.Range(0, UILayers.Count);
@@ -113,6 +324,16 @@ public class UIEditorManagerWindow : EditorWindow
     private const string PATH_CONFIG_FILE = "Assets/Resources/path_config.json";
     private const string UI_CONFIG_FILE = "Assets/Resources/UIConfig.json";
     private const string UI_PATH_CONSTANTS_FILE = "Assets/Resources/UIPath.cs"; // 常量文件路径
+
+    // 当前配置格式版本。读到比这个小的文件就迁移一次，迁移完按新版本存回去。
+    //   0 → 1：只有废弃字段 sortOrder、没有 order 的老配置
+    //   1 → 2：层级默认区间加宽（世界层 200、其余 500），v1 时代发出去的号全都落在新区间之外，必须重排
+    //   2 → 3：序号改成全自动推导，v2 的文件里可能留着手填造成的空洞，读进来重排一次收干净
+    private const int kConfigVersion = 3;
+    // 跳转ID 的起始号。只增不减，删界面也不回收 —— 否则删掉当前最大号后会把同一个号发第二遍。
+    private const int kFirstJumpId = 10000;
+    private const int kDefaultCsvReservedRows = 3;  // 前 3 行留给表头(鲁班的 ##var/##type/##comment)
+    private const int kDefaultCsvReservedCols = 1;  // 第 1 列留给鲁班标记
 
     [MenuItem("Tools/UI管理器")]
     public static void ShowWindow()
@@ -141,6 +362,26 @@ public class UIEditorManagerWindow : EditorWindow
         else
         {
             ScanUIComponents();
+        }
+    }
+
+    // 在 Inspector 里直接改了 UIPanelBehaviour 的 Thickness，窗口重新拿到焦点时回读一次。
+    // 预制体永远是厚度的权威来源，json 里那份只是镜像。
+    void OnFocus()
+    {
+        if (allUIItems == null || allUIItems.Count == 0) { return; }
+
+        if (SyncThicknessFromPrefabs())
+        {
+            MarkDirty();
+            // 厚度在编辑器外面被改了（比如直接在预制体 Inspector 里改）。序号是按厚度算出来的，
+            // 所以回读之后必须重排，不然列表上的号和厚度对不上，还会悄悄重叠。
+            foreach (int layer in allUIItems.Select(i => i.uiLayer).Distinct().ToList())
+            {
+                CompactLayer(layer, out _);
+            }
+            Debug.Log("[NRFramework] 检测到预制体的 Thickness 变了，已回读并重排受影响层级的序号。");
+            Repaint();
         }
     }
 
@@ -247,31 +488,96 @@ public class UIEditorManagerWindow : EditorWindow
         wantsMouseMove = true;
         if (Event.current.type == EventType.MouseMove) Repaint();
 
-        DrawToolbar();
-        DrawSettingsPanel();
-        DrawStatistics();
-        DrawUIList();
-        DrawBottomButtons();
+        // 每次拖动位置更新先清掉悬停目标，再由鼠标底下那一行重新认领。
+        // 不清的话鼠标移出列表后，最后悬停过的那一行会一直留着插入线。
+        if (Event.current.type == EventType.DragUpdated) { _dragHoverItem = null; }
+
+        EditorGUILayout.BeginHorizontal();
+
+        DrawPageTabs();
+
+        EditorGUILayout.BeginVertical();
+        switch (page)
+        {
+            case kPageExport:
+                DrawExportPage();
+                break;
+
+            default:
+                DrawToolbar();
+                DrawSettingsPanel();
+                DrawStatistics();
+                DrawUIList();
+                DrawBottomButtons();
+                break;
+        }
+        EditorGUILayout.EndVertical();
+
+        EditorGUILayout.EndHorizontal();
+    }
+
+    /// <summary>左侧页签栏。只是切换右边画什么，不保存选中项 —— 下次开窗口照样停在 UI 页。</summary>
+    void DrawPageTabs()
+    {
+        EditorGUILayout.BeginVertical(GUILayout.Width(kTabBarWidth), GUILayout.ExpandHeight(true));
+        GUILayout.Space(10);
+
+        DrawPageTabButton(kPageUI, "UI", "扫描、层级、序号、厚度，以及生成路径常量");
+        GUILayout.Space(6);
+        DrawPageTabButton(kPageExport, "导出策划表", "把界面列表导出成 CSV 给策划，支持预留表头行列");
+
+        GUILayout.FlexibleSpace();
+        EditorGUILayout.EndVertical();
+
+        // 两栏之间一条细分隔线
+        if (Event.current.type == EventType.Repaint)
+        {
+            Rect r = GUILayoutUtility.GetLastRect();
+            EditorGUI.DrawRect(new Rect(r.xMax - 1, 0, 1, position.height), new Color(0, 0, 0, 0.35f));
+        }
+    }
+
+    void DrawPageTabButton(int id, string label, string tooltip)
+    {
+        bool on = page == id;
+        Color bg0 = GUI.backgroundColor;
+        if (on) GUI.backgroundColor = new Color(0.29f, 0.62f, 1f);
+
+        if (GUILayout.Button(new GUIContent(label, tooltip), PageTabStyle,
+                GUILayout.Width(kTabBarWidth - 12), GUILayout.Height(kTabButtonHeight)))
+        {
+            page = id;
+            GUI.FocusControl(null);   // 从输入框切页时先收掉焦点，不然 DelayedIntField 会把值带到新页上
+        }
+
+        GUI.backgroundColor = bg0;
+
+        // 选中页左侧加一条高亮竖条，光靠按钮底色在深色皮肤下区分度不够
+        if (on && Event.current.type == EventType.Repaint)
+        {
+            Rect r = GUILayoutUtility.GetLastRect();
+            EditorGUI.DrawRect(new Rect(r.x - 4, r.y, 3, r.height), new Color(0.29f, 0.62f, 1f));
+        }
     }
 
     void DrawToolbar()
     {
-        EditorGUILayout.BeginHorizontal(EditorStyles.toolbar);
+        EditorGUILayout.BeginHorizontal(ToolbarRowStyle, GUILayout.Height(kToolbarHeight));
 
         // 扫描按钮"🔍 扫描"
-        if (GUILayout.Button(UnityIconsEx.SearchContent("扫描"), EditorStyles.toolbarButton, GUILayout.Width(100), GUILayout.Height(50)))
+        if (GUILayout.Button(UnityIconsEx.SearchContent("扫描"), ToolbarBtnStyle, GUILayout.Width(120), GUILayout.Height(kToolbarHeight)))
         {
             ScanUIComponents();
         }
 
         // 加载配置按钮"📂 加载配置"
-        if (GUILayout.Button(UnityIconsEx.FolderContent("加载配置"), EditorStyles.toolbarButton, GUILayout.Width(100), GUILayout.Height(50)))
+        if (GUILayout.Button(UnityIconsEx.FolderContent("加载配置"), ToolbarBtnStyle, GUILayout.Width(120), GUILayout.Height(kToolbarHeight)))
         {
             LoadConfig(true);   // 手动点 → 浮层反馈
         }
 
         // 刷新层级按钮"🔄 刷新层级"：改了 UILayerConfig(SO) 后点这个，面板/分组按最新层级重排(手动，不自动跟)
-        if (GUILayout.Button(new GUIContent("🔄 刷新层级", "重新读取 UILayerConfig(SO) 的层级配置：\n· 新增的层直接出现\n· 原层级被删的 UI 移入待确认区，请重选层级后【保存】\n（改了 SO 记得点这个，面板不会自动跟）"), EditorStyles.toolbarButton, GUILayout.Width(100), GUILayout.Height(50)))
+        if (GUILayout.Button(new GUIContent("🔄 刷新层级", "重新读取 UILayerConfig(SO) 的层级配置：\n· 新增的层直接出现\n· 原层级被删的 UI 移入待确认区，请重选层级后【保存】\n（改了 SO 记得点这个，面板不会自动跟）"), ToolbarBtnStyle, GUILayout.Width(120), GUILayout.Height(kToolbarHeight)))
         {
             RefreshLayers();
         }
@@ -279,12 +585,17 @@ public class UIEditorManagerWindow : EditorWindow
         // 设置按钮"⚙️ 设置"（开启时高亮蓝底，做出"选中tab"的感觉）
         Color tbg0 = GUI.backgroundColor;
         if (showSettings) GUI.backgroundColor = new Color(0.29f, 0.55f, 0.95f);
-        showSettings = GUILayout.Toggle(showSettings, UnityIconsEx.SettingsContent("设置"), EditorStyles.toolbarButton, GUILayout.Width(100), GUILayout.Height(50));
+        showSettings = GUILayout.Toggle(showSettings, UnityIconsEx.SettingsContent("设置"), ToolbarBtnStyle, GUILayout.Width(100), GUILayout.Height(kToolbarHeight));
         GUI.backgroundColor = tbg0;
 
         // 搜索框
-        EditorGUILayout.LabelField("搜索:", GUILayout.Width(40));
-        string newSearchText = EditorGUILayout.TextField(searchText, EditorStyles.toolbarSearchField);
+        GUILayout.Label("搜索:", RowTagStyle, GUILayout.Width(42), GUILayout.Height(kToolbarHeight));
+
+        //先占一格满高的位置，再在里面算一个垂直居中的小 Rect 来画搜索框
+        Rect searchSlot = GUILayoutUtility.GetRect(300f, kToolbarHeight, GUILayout.MinWidth(200), GUILayout.MaxWidth(390));
+        Rect searchRect = new Rect(searchSlot.x, searchSlot.y + (searchSlot.height - kSearchFieldHeight) * 0.5f,
+                                   searchSlot.width, kSearchFieldHeight);
+        string newSearchText = EditorGUI.TextField(searchRect, searchText, SearchFieldStyle);
         if (newSearchText != searchText)
         {
             searchText = newSearchText;
@@ -292,29 +603,30 @@ public class UIEditorManagerWindow : EditorWindow
         }
 
         // 层级过滤
-        bool newFilterByLayer = GUILayout.Toggle(_filterByLayer, "层级:", EditorStyles.toolbarButton, GUILayout.Width(40));
+        bool newFilterByLayer = GUILayout.Toggle(_filterByLayer, "层级", ToolbarBtnStyle, GUILayout.Width(54), GUILayout.Height(kToolbarHeight));
         if (newFilterByLayer != _filterByLayer) { _filterByLayer = newFilterByLayer; FilterUIItems(); }
         filterLayer = Mathf.Clamp(filterLayer, 0, Mathf.Max(0, UILayers.Count - 1));
-        int newFilterLayer = EditorGUILayout.Popup(filterLayer, LayerDisplayNames(), EditorStyles.toolbarDropDown, GUILayout.Width(100));
+        int newFilterLayer = EditorGUILayout.Popup(filterLayer, LayerDisplayNames(), ToolbarDropStyle, GUILayout.Width(120), GUILayout.Height(kToolbarHeight));
         if (newFilterLayer != filterLayer) { filterLayer = newFilterLayer; if (_filterByLayer) FilterUIItems(); }
 
         // 显示已激活
-        showOnlyActive = GUILayout.Toggle(showOnlyActive, "仅激活", EditorStyles.toolbarButton);
+        showOnlyActive = GUILayout.Toggle(showOnlyActive, "仅激活", ToolbarBtnStyle, GUILayout.Width(72), GUILayout.Height(kToolbarHeight));
 
         // 隐藏空层级
-        hideEmptyLayers = GUILayout.Toggle(hideEmptyLayers, "隐藏空层", EditorStyles.toolbarButton);
+        hideEmptyLayers = GUILayout.Toggle(hideEmptyLayers, "隐藏空层", ToolbarBtnStyle, GUILayout.Width(84), GUILayout.Height(kToolbarHeight));
 
         GUILayout.FlexibleSpace();
 
         // 快速操作
-        if (GUILayout.Button("📋 操作", EditorStyles.toolbarDropDown, GUILayout.Width(60)))
+        if (GUILayout.Button("📋 操作", ToolbarDropStyle, GUILayout.Width(80), GUILayout.Height(kToolbarHeight)))
         {
             GenericMenu menu = new GenericMenu();
             menu.AddItem(new GUIContent("全部激活"), false, () => SetAllActive(true));
             menu.AddItem(new GUIContent("全部禁用"), false, () => SetAllActive(false));
             menu.AddSeparator("");
+            // 旧的「自动排序」已移除：它写的是废弃字段 sortOrder（层内 *10、层间 +1000），
+            // 和 Canvas 序号完全是两回事，留着只会让人以为点一下就能重排序号。
             menu.AddItem(new GUIContent("重置层级"), false, ResetAllLayers);
-            menu.AddItem(new GUIContent("自动排序"), false, AutoSortByLayer);
             menu.AddSeparator("");
             //menu.AddItem(new GUIContent("导出为CSV"), false, ExportToCSV);
             menu.AddItem(new GUIContent("显示所有层级"), false, () =>
@@ -408,13 +720,14 @@ public class UIEditorManagerWindow : EditorWindow
         int total = allUIItems.Count;
         int active = allUIItems.Count(i => i.isActive);
 
-        EditorGUILayout.BeginHorizontal("box");
-        GUILayout.Label("📊", GUILayout.Width(20));
-        GUILayout.Label($"总数 {total}", EditorStyles.boldLabel, GUILayout.Width(64));
+        const float statH = 28f;
+        EditorGUILayout.BeginHorizontal("box", GUILayout.Height(statH + 6));
+        GUILayout.Label("📊", StatBoldStyle, GUILayout.Width(24), GUILayout.Height(statH));
+        GUILayout.Label($"总数 {total}", StatBoldStyle, GUILayout.Width(76), GUILayout.Height(statH));
 
         Color old = GUI.contentColor;
         GUI.contentColor = new Color(0.40f, 0.85f, 0.42f);
-        GUILayout.Label($"激活 {active}", EditorStyles.boldLabel, GUILayout.Width(64));
+        GUILayout.Label($"激活 {active}", StatBoldStyle, GUILayout.Width(76), GUILayout.Height(statH));
         GUI.contentColor = old;
 
         // 彩色计数 chip：只显示有内容的层级(省得挤)
@@ -423,30 +736,32 @@ public class UIEditorManagerWindow : EditorWindow
             int count = layerItems.ContainsKey(layer) ? layerItems[layer].Count : 0;
             if (count == 0) continue;
 
-            Rect dot = GUILayoutUtility.GetRect(9, 9, GUILayout.Width(9), GUILayout.Height(16));
-            dot.height = 9; dot.y += 4;
+            Rect dot = GUILayoutUtility.GetRect(11, 11, GUILayout.Width(11), GUILayout.Height(statH));
+            dot.height = 11; dot.y += (statH - 11) * 0.5f;
             EditorGUI.DrawRect(dot, LayerColor(layer));
 
             // chip 可点击 → 直接筛选该层(再点"层级"开关可取消)
             var chip = new GUIContent($"{GetLayerName(layer)} {count}", "点击只看该层级");
-            if (GUILayout.Button(chip, EditorStyles.miniLabel))
+            if (GUILayout.Button(chip, StatBoldStyle, GUILayout.Height(statH)))
             {
                 _filterByLayer = true; filterLayer = layer; FilterUIItems();
             }
-            GUILayout.Space(6);
+            GUILayout.Space(8);
         }
 
         // 批次列图例：告诉别的开发者 ~估 / 实 是什么
-        GUILayout.Space(10);
+        GUILayout.Space(12);
         Color lg = GUI.contentColor;
         GUI.contentColor = new Color(1f, 1f, 1f, 0.7f);
-        GUILayout.Label("｜ 批次列：", EditorStyles.miniLabel, GUILayout.Width(58));
+        GUILayout.Label("｜ 批次列：", StatMiniStyle, GUILayout.Width(64), GUILayout.Height(statH));
         GUI.contentColor = new Color(0.4f, 0.8f, 0.45f);
-        GUILayout.Label("~估=静态预估", EditorStyles.miniLabel, GUILayout.Width(78));
+        GUILayout.Label("~估=静态预估", StatMiniStyle, GUILayout.Width(86), GUILayout.Height(statH));
         GUI.contentColor = new Color(0.4f, 0.7f, 1f);
-        GUILayout.Label("实=实测(点【测】)", EditorStyles.miniLabel, GUILayout.Width(108));
+        GUILayout.Label("实=实测(点【测】)", StatMiniStyle, GUILayout.Width(116), GUILayout.Height(statH));
         GUI.contentColor = new Color(1f, 1f, 1f, 0.7f);
-        GUILayout.Label("XM=纹理运行内存(非打包体积)  射线N=RaycastTarget开启数(纯装饰可关)", EditorStyles.miniLabel, GUILayout.Width(360));
+        GUILayout.Label(new GUIContent("XM=纹理运行内存  射线N=RaycastTarget开启数",
+                "XM：纹理加载到内存后约占多少 MB，不是打包体积\n射线N：开着 Raycast Target 的图形数，纯装饰的可以关掉省输入开销"),
+            StatMiniStyle, GUILayout.Width(300), GUILayout.Height(statH));
         GUI.contentColor = lg;
 
         GUILayout.FlexibleSpace();
@@ -456,7 +771,7 @@ public class UIEditorManagerWindow : EditorWindow
         {
             Color pcc = GUI.contentColor;
             GUI.contentColor = new Color(0.4f, 0.7f, 1f);
-            GUILayout.Label($"▶ 当前帧总批次 {UnityStats.batches}", EditorStyles.miniBoldLabel);
+            GUILayout.Label($"▶ 当前帧总批次 {UnityStats.batches}", StatBoldStyle, GUILayout.Height(statH));
             GUI.contentColor = pcc;
         }
         EditorGUILayout.EndHorizontal();
@@ -508,34 +823,65 @@ public class UIEditorManagerWindow : EditorWindow
                 // 隐藏空层级(勾选后跳过没内容的层)
                 if (hideEmptyLayers && itemCount == 0) continue;
 
+                // 本层的 sortingOrder 区间（只读，来自 UILayerConfig）。
+                // 和层名拼在同一行文本里 —— 单独右对齐一列的话，视线要在标题和右边缘之间来回跳。
+                int hStart = UILayers.StartOrder(layer);
+                int hEnd = UILayers.EndOrder(layer);
+                int hUsed = shown.Sum(i => Mathf.Max(0, i.thickness) + 1);   //每个界面占 thickness + 1 个号
+
+                string headTip =
+                    $"「{GetLayerName(layer)}」的 sortingOrder 区间（在 UILayerConfig 里配置，这里只读）\n" +
+                    $"范围：{hStart} ～ {hEnd}，共 {hEnd - hStart + 1} 个号\n" +
+                    $"已占用：{hUsed} 个（每个界面占 厚度+1 个号）\n" +
+                    $"下一个新界面会拿到：{hStart + hUsed}";
+
                 // 标题栏底纹染上层级主题色(有内容深一点，空层淡一点)，分区感更强
-                var headStyle = new GUIStyle(EditorStyles.toolbar) { fixedHeight = 24 };
                 Color hbg0 = GUI.backgroundColor;
                 GUI.backgroundColor = Color.Lerp(Color.white, LayerColor(layer), itemCount > 0 ? 0.55f : 0.18f);
-                EditorGUILayout.BeginHorizontal(headStyle, GUILayout.Height(24));
+                EditorGUILayout.BeginHorizontal(LayerHeaderStyle, GUILayout.Height(kLayerHeaderHeight));
                 GUI.backgroundColor = hbg0;   // 立刻还原，别染到里面的文字/圆点
 
                 // 层级主题色圆点
-                Rect gdot = GUILayoutUtility.GetRect(14, 24, GUILayout.Width(14), GUILayout.Height(24));
-                gdot.x += 3; gdot.y += 8; gdot.width = 9; gdot.height = 9;
+                Rect gdot = GUILayoutUtility.GetRect(20, kLayerHeaderHeight,
+                    GUILayout.Width(20), GUILayout.Height(kLayerHeaderHeight));
+                gdot.x += 4; gdot.y += (kLayerHeaderHeight - 14) * 0.5f; gdot.width = 14; gdot.height = 14;
                 Color gdc = LayerColor(layer);        // 空层级也用本色，只是调淡提示"暂无内容"
                 if (itemCount == 0) gdc.a = 0.4f;
                 EditorGUI.DrawRect(gdot, gdc);
 
-                var foldStyle = new GUIStyle(EditorStyles.foldout) { fontSize = 13, fontStyle = FontStyle.Bold };
                 layerFoldoutStates[layerKey] = EditorGUILayout.Foldout(
                     layerFoldoutStates[layerKey],
-                    $" {GetLayerName(layer)}  ·  {layer}   ({itemCount})",
+                    new GUIContent($" {GetLayerName(layer)}  ·  {layer}    —    区间 {hStart} - {hEnd}    ({itemCount})", headTip),
                     true,
-                    foldStyle
+                    LayerFoldoutStyle
                 );
+
+                GUILayout.FlexibleSpace();
+
+                // 整理：日常用不到（改厚度/调序之后会自动重排），留着是为了修复外部改动留下的烂摊子，
+                // 比如直接在预制体 Inspector 里改了厚度、或者手改过 json。
+                if (itemCount > 0)
+                {
+                    if (GUILayout.Button(new GUIContent("整理",
+                            $"从预制体重新读一遍厚度，再把「{GetLayerName(layer)}」的序号从 {hStart} 起重排。\n" +
+                            $"当前 {itemCount} 个界面共占 {hUsed} 个号。\n" +
+                            "正常改厚度、拖动、换层之后会自动重排，这个按钮只在数据被外部改乱时才需要。"),
+                            LayerBtnStyle, GUILayout.Width(58)))
+                    {
+                        //弹窗会让窗口失焦再聚焦，关掉之后 OnFocus 会回读厚度。
+                        //所以这里必须先同步厚度再排号，否则排完立刻被回读的新厚度顶掉，号就全错位。
+                        SyncThicknessFromPrefabs();
+                        CompactLayer(layer);
+                    }
+                    GUILayout.Space(6);
+                }
 
                 // 如果该层级为空，显示提示
                 if (itemCount == 0)
                 {
-                    GUILayout.FlexibleSpace();
-                    GUILayout.Label("(空)", EditorStyles.miniLabel);
+                    GUILayout.Label("(空)", EditorStyles.miniLabel, GUILayout.Height(kLayerHeaderHeight));
                 }
+                GUILayout.Space(6);
 
                 EditorGUILayout.EndHorizontal();
 
@@ -554,9 +900,9 @@ public class UIEditorManagerWindow : EditorWindow
                     }
                     else
                     {
-                        // 按排序值和名称排序
+                        // 同一层按 Canvas 序号升序；未发号的(—)排最后，不要插在中间打断阅读
                         var sortedItems = shown
-                            .OrderBy(i => i.sortOrder)
+                            .OrderBy(i => i.order == kUnassignedOrder ? int.MaxValue : i.order)
                             .ThenBy(i => i.prefabName)
                             .ToList();
 
@@ -579,12 +925,49 @@ public class UIEditorManagerWindow : EditorWindow
         // 斑马纹：奇数行底色略深，长列表更好扫读
         Color rbg0 = GUI.backgroundColor;
         if (rowIndex % 2 == 1) GUI.backgroundColor = new Color(0.86f, 0.87f, 0.9f);
-        Rect rowRect = EditorGUILayout.BeginHorizontal("box");
+        // 一个条目占两行：第一行是会动手改的（层级 / 序号 / 厚度）和体检数据，
+        // 第二行是只读的跳转ID 和完整路径。挤在一行里路径永远被压到放不下。
+        Rect rowRect = EditorGUILayout.BeginVertical("box");
         GUI.backgroundColor = rbg0;
-        GUILayout.Space(5);   // 给左侧色条留位置
+
+        EditorGUILayout.BeginHorizontal();
+        GUILayout.Space(10);   // 给左侧 6px 色条留位置
+
+        // 拖动把手。只让这一小块可拖，不做整行可拖 —— 整行可拖会和层级下拉、厚度输入框、右侧按钮抢鼠标。
+        GUILayout.Label(new GUIContent(string.Empty,
+                "按住这里拖动排序：松开在同层的另一行上＝插到它前面，本层序号会自动重排\n不能跨层拖动，换层请用右边的层级下拉框"),
+            DragHandleStyle, GUILayout.Width(18), GUILayout.Height(kRowCtrlHeight));
+        Rect handleRect = GUILayoutUtility.GetLastRect();
+        EditorGUIUtility.AddCursorRect(handleRect, MouseCursor.Pan);
+
+        // 抓手的三道横杠手工画：≡ / ⣿ 这类字符在编辑器字体里不一定有字形，画出来是空白
+        if (Event.current.type == EventType.Repaint)
+        {
+            Color grip = new Color(1f, 1f, 1f, 0.55f);
+            float gw = 10f;
+            float gx = handleRect.x + (handleRect.width - gw) * 0.5f;
+            float gcy = handleRect.y + handleRect.height * 0.5f;
+            for (int k = -1; k <= 1; k++)
+            {
+                EditorGUI.DrawRect(new Rect(gx, gcy + k * 4f - 1f, gw, 2f), grip);
+            }
+        }
+
+        // 上移 / 下移一格。拖动适合大跨度调整，挪一格还要瞄准落点太费劲了。
+        // 左右并排而不是上下叠放：叠起来每个只有半行高，点都点不准。
+        if (GUILayout.Button(new GUIContent("▲", "在本层内上移一格（序号会自动重排）"),
+                StepBtnStyle, GUILayout.Width(kRowCtrlHeight), GUILayout.Height(kRowCtrlHeight)))
+        {
+            MoveItemByStep(item, -1);
+        }
+        if (GUILayout.Button(new GUIContent("▼", "在本层内下移一格（序号会自动重排）"),
+                StepBtnStyle, GUILayout.Width(kRowCtrlHeight), GUILayout.Height(kRowCtrlHeight)))
+        {
+            MoveItemByStep(item, 1);
+        }
 
         // 激活开关
-        bool newActive = EditorGUILayout.Toggle(item.isActive, GUILayout.Width(20));
+        bool newActive = EditorGUILayout.Toggle(item.isActive, GUILayout.Width(22), GUILayout.Height(kRowCtrlHeight));
         if (newActive != item.isActive)
         {
             item.isActive = newActive;
@@ -597,11 +980,21 @@ public class UIEditorManagerWindow : EditorWindow
 
         // 预制体名称（可点击）
         GUIContent nameContent = new GUIContent(item.prefabName,
-            $"\n     层级: {GetLayerName(item.uiLayer)}\n     排序: {item.sortOrder} \n     完整路径:      {item.prefabPath}");
+            $"\n     层级: {GetLayerName(item.uiLayer)}" +
+            $"\n     序号: {(item.order == kUnassignedOrder ? "未发号" : item.order.ToString())}  厚度: {item.thickness}" +
+            $"\n     跳转ID: {item.jumpId}" +
+            $"\n     完整路径:      {item.prefabPath}");
 
-        if (GUILayout.Button(nameContent, EditorStyles.label, GUILayout.Width(200)))
+        if (GUILayout.Button(nameContent, RowNameStyle, GUILayout.Width(140), GUILayout.Height(kRowCtrlHeight)))
         {
             OpenPrefab(item.prefabPath);
+        }
+
+        //记下界面名这一列的左边界，第二行的 ID 要对齐到这里。
+        //只在 Repaint 取：Layout 阶段拿到的 Rect 还是空的。所有行布局一致，缓存一个值就够。
+        if (Event.current.type == EventType.Repaint)
+        {
+            _nameColumnIndent = GUILayoutUtility.GetLastRect().x - rowRect.x;
         }
 
         // 待确认项：一个绿色 ✓ 按钮，点了就确认(移出待确认区)
@@ -609,7 +1002,8 @@ public class UIEditorManagerWindow : EditorWindow
         {
             Color cb = GUI.backgroundColor;
             GUI.backgroundColor = new Color(0.30f, 0.70f, 0.38f);
-            if (GUILayout.Button(new GUIContent("✓", "确认该层级(自动识别的，确认后移入正式层级分组)"), GUILayout.Width(26)))
+            if (GUILayout.Button(new GUIContent("✓", "确认该层级(自动识别的，确认后移入正式层级分组)"),
+                    GUILayout.Width(28), GUILayout.Height(kRowCtrlHeight)))
             {
                 item.layerConfirmed = true;
                 MarkDirty();
@@ -618,11 +1012,12 @@ public class UIEditorManagerWindow : EditorWindow
         }
 
         // 层级选择 - 这里会触发重新分组
-        EditorGUILayout.LabelField("层级:", GUILayout.Width(35));
+        float lineH = kRowCtrlHeight;
+        GUILayout.Label("层级:", RowTagStyle, GUILayout.Width(40), GUILayout.Height(lineH));
         int oldLayer = item.uiLayer;
         Color lbg0 = GUI.backgroundColor;
         GUI.backgroundColor = Color.Lerp(Color.white, LayerColor(item.uiLayer), 0.35f);  // 下拉染层级色，和左侧色条呼应
-        int newLayer = EditorGUILayout.Popup(item.uiLayer, LayerDisplayNames(), GUILayout.Width(100));
+        int newLayer = EditorGUILayout.Popup(item.uiLayer, LayerDisplayNames(), RowPopupStyle, GUILayout.Width(106), GUILayout.Height(lineH));
         GUI.backgroundColor = lbg0;
         if (newLayer != oldLayer)
         {
@@ -633,25 +1028,54 @@ public class UIEditorManagerWindow : EditorWindow
             MarkDirty();
         }
 
-        // 排序值
-        //EditorGUILayout.LabelField("排序:", GUILayout.Width(35));
-        //int newSort = EditorGUILayout.IntField(item.sortOrder, GUILayout.Width(50));
-        //if (newSort != item.sortOrder)
-        //{
-        //    item.sortOrder = newSort;
-        //    // 排序值改变，重新排序显示
-        //    Repaint();
-        //}
+        // Canvas 序号 + 厚度。越出本层 order 区间的整段标红——这类项不会生成常量。
+        int lStart = UILayers.StartOrder(item.uiLayer);
+        int lEnd = UILayers.EndOrder(item.uiLayer);
+        bool outOfRange = IsOrderOutOfRange(item);
+        UIItem overlap = OverlapPartner(item);
+        Color oc0 = GUI.contentColor;
+        if (outOfRange || overlap != null) GUI.contentColor = new Color(0.95f, 0.35f, 0.32f);
 
-        //// 文件夹路径显示（仅显示GUI下的相对路径）
-        //EditorGUILayout.LabelField(item.folderPath, EditorStyles.miniLabel, GUILayout.Width(200));
+        string occupied = item.order == kUnassignedOrder ? "未发号"
+                        : item.thickness > 0 ? $"{item.order} - {item.order + item.thickness}"
+                        : item.order.ToString();
 
-        // 完整路径显示（可直接选中复制：鼠标划选 → Ctrl+C）
-        Color pc = GUI.contentColor;
-        GUI.contentColor = new Color(0.45f, 0.68f, 1f);   // 淡蓝，像可复制的链接
-        EditorGUILayout.SelectableLabel(item.prefabPath, EditorStyles.label,
-            GUILayout.Height(EditorGUIUtility.singleLineHeight), GUILayout.ExpandWidth(true));
-        GUI.contentColor = pc;
+        GUIContent orderTip = new GUIContent("序号:",
+            outOfRange
+                ? $"⚠ 超出本层区间 [{lStart}, {lEnd}]，生成路径常量时会跳过这一项"
+                : overlap != null
+                ? $"⚠ 和「{overlap.prefabName}」抢号：本面板占 [{item.order}, {item.order + item.thickness}]，" +
+                  $"它占 [{overlap.order}, {overlap.order + overlap.thickness}]\n" +
+                  "两个界面用同一批 sortingOrder，运行时谁盖谁不确定。\n" +
+                  "点层级标题右边的【整理】重排本层。"
+                : $"根 Canvas 的 sortingOrder，本面板占用 [{item.order}, {item.order + item.thickness}]，" +
+                  $"本层区间 [{lStart}, {lEnd}]\n" +
+                  "序号是算出来的，不用手填：本层从区间起点开始挨个排，每个界面占 厚度+1 个号。\n" +
+                  "要改上下关系用左边的 ▲▼ 或拖动把手；要给界面内部留号就改厚度。");
+        GUILayout.Label(orderTip, RowTagStyle, GUILayout.Width(40), GUILayout.Height(lineH));
+
+        //只读。序号由「先后顺序 + 厚度」推导，手填会反过来破坏这个推导
+        GUILayout.Label(new GUIContent(occupied, orderTip.tooltip), RowOrderStyle,
+            GUILayout.Width(74), GUILayout.Height(lineH));
+
+        GUILayout.Space(8);
+
+        GUIContent thickTip = new GUIContent("厚度:",
+            "本面板在序号之上额外预留几个 sortingOrder 给内部使用，0 = 只占序号自己。\n" +
+            "这个值存在预制体根节点的 UIPanelBehaviour 上，在这里改会直接写回预制体。\n" +
+            "加厚如果压到后面的界面，那一串会自动顺延");
+        GUILayout.Label(thickTip, RowTagStyle, GUILayout.Width(40), GUILayout.Height(lineH));
+
+        int typedThickness = EditorGUILayout.DelayedIntField(item.thickness, RowFieldStyle, GUILayout.Width(44), GUILayout.Height(lineH));
+        if (typedThickness != item.thickness)
+        {
+            SetThicknessByHand(item, typedThickness);
+        }
+
+        GUI.contentColor = oc0;
+
+        // 右边的体检数据和操作按钮整体靠右，中间留白，和第二行的路径各占一条视线
+        GUILayout.FlexibleSpace();
 
         // 批次小标：估(静态) + 实(运行时)，红绿灯着色，悬停看构成
         if (item.analyzed)
@@ -663,22 +1087,27 @@ public class UIEditorManagerWindow : EditorWindow
                          (item.realBatches >= 0 ? $"\n运行时实测 = {item.realBatches}" : "\n(实测:Play模式下点【测】)");
             Color bc0 = GUI.contentColor;
             GUI.contentColor = EstBatchColor(item.estBatches);
-            GUILayout.Label(new GUIContent($"~估{item.estBatches}", tip), EditorStyles.miniBoldLabel, GUILayout.Width(46));
+            GUILayout.Label(new GUIContent($"~估{item.estBatches}", tip), RowStatStyle,
+                GUILayout.Width(52), GUILayout.Height(kRowCtrlHeight));
             if (item.realBatches >= 0)
             {
                 GUI.contentColor = EstBatchColor(item.realBatches);
-                GUILayout.Label(new GUIContent($"实{item.realBatches}", tip), EditorStyles.miniBoldLabel, GUILayout.Width(42));
+                GUILayout.Label(new GUIContent($"实{item.realBatches}", tip), RowStatStyle,
+                    GUILayout.Width(46), GUILayout.Height(kRowCtrlHeight));
             }
             else
             {
                 GUI.contentColor = new Color(1f, 1f, 1f, 0.4f);
-                GUILayout.Label(new GUIContent("实?", "Play模式下点右侧【测】实测"), EditorStyles.miniLabel, GUILayout.Width(42));
+                GUILayout.Label(new GUIContent("实?", "Play模式下点右侧【测】实测"), RowStatStyle,
+                    GUILayout.Width(46), GUILayout.Height(kRowCtrlHeight));
             }
             GUI.contentColor = bc0;
         }
         else
         {
-            GUILayout.Label(new GUIContent("未测", "点【扫描】做静态体检"), EditorStyles.miniLabel, GUILayout.Width(88));
+            //宽度 = 估(52) + 实(46)，没体检过的行也占住同样的两列，右边的内存/射线才不会左右跳
+            GUILayout.Label(new GUIContent("未测", "点【扫描】做静态体检"), RowStatStyle,
+                GUILayout.Width(98), GUILayout.Height(kRowCtrlHeight));
         }
 
         // 内存(纹理) + 射线目标
@@ -689,21 +1118,21 @@ public class UIEditorManagerWindow : EditorWindow
             GUI.contentColor = mb < 2f ? new Color(0.4f, 0.8f, 0.45f) : mb < 6f ? new Color(0.95f, 0.7f, 0.2f) : new Color(0.9f, 0.35f, 0.3f);
             GUILayout.Label(new GUIContent($"{mb:0.0}M",
                     $"纹理运行内存 ≈ {mb:0.00} MB\n加载到内存(RAM)后占用，纹理为主，不用build\n注意：这是【运行内存】，不是打包磁盘体积；共享图集会各行重复计，别直接相加\n想降内存靠：压缩格式/降分辨率/关Mipmap(打图集主要降的是批次)"),
-                EditorStyles.miniBoldLabel, GUILayout.Width(46));
+                RowStatStyle, GUILayout.Width(52), GUILayout.Height(kRowCtrlHeight));
             GUI.contentColor = item.raycastCount <= 8 ? new Color(0.4f, 0.8f, 0.45f) : item.raycastCount <= 20 ? new Color(0.95f, 0.7f, 0.2f) : new Color(0.9f, 0.35f, 0.3f);
             GUILayout.Label(new GUIContent($"射线{item.raycastCount}",
                     $"raycastTarget 处于【开启】状态的图形数：{item.raycastCount}\n纯装饰/不需要接收点击的，把 Image/Text 的 Raycast Target 取消勾选即可省输入射线开销"),
-                EditorStyles.miniBoldLabel, GUILayout.Width(48));
+                RowStatStyle, GUILayout.Width(58), GUILayout.Height(kRowCtrlHeight));
             GUI.contentColor = mc0;
         }
 
         // 操作按钮
-        EditorGUILayout.BeginHorizontal(GUILayout.Width(120));
+        EditorGUILayout.BeginHorizontal(GUILayout.Width(kRowButtonSize * 4 + 12));
 
         // 实测批次 "测"(Play模式下有效)
         Color mb0 = GUI.backgroundColor;
         if (EditorApplication.isPlaying) GUI.backgroundColor = new Color(0.29f, 0.55f, 0.95f);
-        if (GUILayout.Button(new GUIContent("测", "运行(Play)模式下实测该界面真实批次"), GUILayout.Width(26), GUILayout.Height(25)))
+        if (GUILayout.Button(new GUIContent("测", "运行(Play)模式下实测该界面真实批次"), GUILayout.Width(kRowButtonSize), GUILayout.Height(kRowButtonSize)))
         {
             StartMeasureBatches(item);
         }
@@ -713,28 +1142,45 @@ public class UIEditorManagerWindow : EditorWindow
 
         // 在系统文件夹中定位 "📁"
         var cFolder = new GUIContent(UnityIconsEx.Folder) { tooltip = "在系统文件夹中定位该预制体" };
-        if (GUILayout.Button(cFolder, GUILayout.Width(25), GUILayout.Height(25)))
+        if (GUILayout.Button(cFolder, GUILayout.Width(kRowButtonSize), GUILayout.Height(kRowButtonSize)))
         {
             EditorUtility.RevealInFinder(item.prefabPath);
         }
 
         // 打开预制体编辑 "🔍"
         var cPrefab = new GUIContent(UnityIconsEx.Prefab) { tooltip = "打开预制体(进入编辑模式)" };
-        if (GUILayout.Button(cPrefab, GUILayout.Width(25), GUILayout.Height(25)))
+        if (GUILayout.Button(cPrefab, GUILayout.Width(kRowButtonSize), GUILayout.Height(kRowButtonSize)))
         {
             AssetDatabase.OpenAsset(AssetDatabase.LoadAssetAtPath<GameObject>(item.prefabPath));
         }
 
         // 在 Project 中选中定位 "📦"
         var cInfo = new GUIContent(UnityIconsEx.Info) { tooltip = "在 Project 窗口中选中并高亮" };
-        if (GUILayout.Button(cInfo, GUILayout.Width(25), GUILayout.Height(25)))
+        if (GUILayout.Button(cInfo, GUILayout.Width(kRowButtonSize), GUILayout.Height(kRowButtonSize)))
         {
             OpenPrefab(item.prefabPath);
         }
 
+        EditorGUILayout.EndHorizontal();   // 操作按钮组
+
+        EditorGUILayout.EndHorizontal();   // 第一行
+
+        // —— 第二行：只读信息。跳转ID 是策划表的主键，界面怎么挪都不变；路径可划选复制 ——
+        EditorGUILayout.BeginHorizontal();
+        GUILayout.Space(_nameColumnIndent);   // 和第一行的界面名左对齐（宽度实测得来，见上面）
+        GUILayout.Label(new GUIContent($"ID: {item.jumpId}",
+                "跳转ID，导出给策划的表里当主键。\n从 10000 起只增不减：拖动、改序号、改厚度、换层级都不会动它，\n删掉界面这个号也不回收，避免下一个新界面拿到同一个号"),
+            RowIdStyle, GUILayout.Width(140), GUILayout.Height(kSubRowHeight));
+        //ID 这一格占满第一行界面名那一列的宽度，后面的路径就正好起在「层级:」下面，两行对得上
+
+        Color pc = GUI.contentColor;
+        GUI.contentColor = new Color(0.45f, 0.68f, 1f);   // 淡蓝，像可复制的链接
+        EditorGUILayout.SelectableLabel(item.prefabPath, RowPathStyle,
+            GUILayout.Height(kSubRowHeight), GUILayout.ExpandWidth(true));
+        GUI.contentColor = pc;
         EditorGUILayout.EndHorizontal();
 
-        EditorGUILayout.EndHorizontal();
+        EditorGUILayout.EndVertical();
 
         GUI.color = rowColor0;   // 还原禁用置灰的整行 tint
 
@@ -742,7 +1188,90 @@ public class UIEditorManagerWindow : EditorWindow
         if (Event.current.type == EventType.Repaint)
         {
             Color stripe = item.layerConfirmed ? LayerColor(item.uiLayer) : new Color(0.95f, 0.6f, 0.15f);
-            EditorGUI.DrawRect(new Rect(rowRect.x + 2, rowRect.y + 1, 3, rowRect.height - 2), stripe);
+            EditorGUI.DrawRect(new Rect(rowRect.x + 2, rowRect.y + 1, 6, rowRect.height - 2), stripe);
+        }
+
+        HandleRowDrag(item, rowRect, handleRect);
+    }
+
+    /// <summary>
+    /// 行的拖动排序。拖 A 放到 B 上 = 把 A 插到 B 的位置，B 及其后面连续的一串整体顺延。
+    /// 只改 order，不碰 thickness，也不写预制体。
+    /// </summary>
+    void HandleRowDrag(UIItem item, Rect rowRect, Rect handleRect)
+    {
+        Event e = Event.current;
+
+        switch (e.type)
+        {
+            case EventType.MouseDown:
+                // 只记一下按在谁的把手上。真正起拖要等鼠标动起来，
+                // 否则在把手上单纯点一下也会被当成拖动，拖出一个空的 DragAndDrop。
+                if (e.button == 0 && handleRect.Contains(e.mousePosition)) { _dragItem = item; }
+                break;
+
+            case EventType.MouseUp:
+                _dragItem = null;
+                break;
+
+            case EventType.MouseDrag:
+                if (_dragItem != item) { break; }
+                DragAndDrop.PrepareStartDrag();
+                DragAndDrop.objectReferences = new UnityEngine.Object[0];   // 不赋值 StartDrag 不会生效
+                DragAndDrop.SetGenericData(kDragKey, item);
+                DragAndDrop.StartDrag(item.prefabName);
+                e.Use();
+                break;
+
+            case EventType.DragUpdated:
+            case EventType.DragPerform:
+            {
+                if (!rowRect.Contains(e.mousePosition)) { break; }
+
+                UIItem src = DragAndDrop.GetGenericData(kDragKey) as UIItem;
+                if (src == null || src == item) { break; }
+
+                bool sameLayer = src.uiLayer == item.uiLayer;
+                DragAndDrop.visualMode = sameLayer ? DragAndDropVisualMode.Move : DragAndDropVisualMode.Rejected;
+                _dragHoverItem = item;
+                _dragHoverValid = sameLayer;
+
+                if (e.type == EventType.DragPerform)
+                {
+                    DragAndDrop.AcceptDrag();
+                    _dragItem = null;
+                    _dragHoverItem = null;
+
+                    if (!sameLayer)
+                    {
+                        ShowNotification(new GUIContent("⚠ 不能跨层拖动"));
+                        Debug.LogWarning($"[NRFramework] 「{src.prefabName}」在{GetLayerName(src.uiLayer)}、" +
+                                         $"「{item.prefabName}」在{GetLayerName(item.uiLayer)}，" +
+                                         $"拖动只能在同一层内调整序号。要换层请用这一行的层级下拉框，换层会自动重发序号。");
+                    }
+                    else
+                    {
+                        MoveItemBefore(src, item);
+                    }
+                    Repaint();
+                }
+                e.Use();
+                break;
+            }
+
+            case EventType.DragExited:
+                _dragItem = null;
+                _dragHoverItem = null;
+                break;
+
+            case EventType.Repaint:
+                // 目标行顶部画一条插入线：蓝=可以放，红=跨层会被拒
+                if (_dragHoverItem == item && _dragItem != null)
+                {
+                    EditorGUI.DrawRect(new Rect(rowRect.x, rowRect.y - 1, rowRect.width, 2f),
+                        _dragHoverValid ? new Color(0.29f, 0.62f, 1f) : new Color(0.90f, 0.35f, 0.30f));
+                }
+                break;
         }
     }
 
@@ -800,6 +1329,15 @@ public class UIEditorManagerWindow : EditorWindow
 
         layerItems[newLayer].Add(item);
 
+        // 换层后旧 order 属于【旧层】的区间，在新层里必定越界，必须重发一个：接在新层末尾。
+        // 调用方已经先把 item.uiLayer 改成 newLayer 了，这里直接按新层算。
+        item.order = kUnassignedOrder;
+        item.order = AppendToLayerEnd(item);
+
+        // 旧层让出来的号要收回去，新层也顺手排一遍
+        CompactLayer(oldLayer);
+        CompactLayer(newLayer);
+
         // 确保层级展开状态存在
         string layerKey = $"layer_{newLayer}";
         if (!layerFoldoutStates.ContainsKey(layerKey))
@@ -830,15 +1368,19 @@ public class UIEditorManagerWindow : EditorWindow
 
         // 保存按钮"💾 保存配置"（绿色主色）
         GUI.backgroundColor = new Color(0.30f, 0.70f, 0.38f);
-        if (GUILayout.Button(UnityIconsEx.SaveContent("保存配置"), GUILayout.Width(110), GUILayout.Height(30)))
+        if (GUILayout.Button(UnityIconsEx.SaveContent("保存配置"), BigButtonStyle,
+                GUILayout.Width(170), GUILayout.Height(kBottomButtonHeight)))
         {
             SaveConfig();
             ShowNotification(new GUIContent("💾 已保存 UI 配置"));
         }
 
+        GUILayout.Space(14);
+
         // 生成路径常量按钮 "🚀 生成路径常量"（蓝色强调）
         GUI.backgroundColor = new Color(0.29f, 0.55f, 0.95f);
-        if (GUILayout.Button(UnityIconsEx.StarContent("生成路径常量"), GUILayout.Width(130), GUILayout.Height(30)))
+        if (GUILayout.Button(UnityIconsEx.StarContent("生成路径常量"), BigButtonStyle,
+                GUILayout.Width(200), GUILayout.Height(kBottomButtonHeight)))
         {
             GenerateUIPathConstants();
         }
@@ -903,10 +1445,20 @@ public class UIEditorManagerWindow : EditorWindow
             GameObject prefab = AssetDatabase.LoadAssetAtPath<GameObject>(path);
             if (prefab == null) continue;
 
-            // 检查是否有Canvas或UI组件
-            UIPanelBehaviour uIPanelBehaviour = prefab.GetComponentInChildren<UIPanelBehaviour>(true);
+            // 只认【根节点】上的 UIPanelBehaviour —— 运行时 UIView.CreateAsync 取的就是根节点。
+            // 这里若用 GetComponentInChildren，挂在子节点上的预制体会进列表、还能配序号和厚度，
+            // 但运行时根本创建不出面板，等于配了个永远不生效的界面。
+            UIPanelBehaviour uIPanelBehaviour = prefab.GetComponent<UIPanelBehaviour>();
             if (uIPanelBehaviour == null)
+            {
+                //挂错位置（子节点上有、根节点没有）是个容易找半天的坑，单独提示一下
+                if (prefab.GetComponentInChildren<UIPanelBehaviour>(true) != null)
+                {
+                    Debug.LogWarning($"[NRFramework] 预制体 \"{path}\" 的 UIPanelBehaviour 挂在子节点上，" +
+                                     $"必须挂在根节点才会被框架识别。该预制体已跳过，不进 UI 列表。");
+                }
                 continue;
+            }
             RectTransform rectTransform = prefab.GetComponentInChildren<RectTransform>(true);
             if (rectTransform == null) continue;
 
@@ -959,6 +1511,7 @@ public class UIEditorManagerWindow : EditorWindow
                 // 新发现的UI默认使用normalRoot层级
                 uiLayer = DetectUILayer(prefab, path),
                 sortOrder = 0,
+                order = kUnassignedOrder,   // 占位，扫描结束后由 NormalizeAfterLoad 统一发号
                 layerConfirmed = false   // 自动识别的，进"待确认区"让用户过目
             };
 
@@ -976,6 +1529,10 @@ public class UIEditorManagerWindow : EditorWindow
 
         // 4. 更新数据
         allUIItems = scannedItems;
+
+        // 回读厚度并给新扫到的界面发序号 / 跳转ID。必须在 SaveConfig 之前，否则存出去的是 order 未发号的半成品。
+        // 这里传当前版本号：能走到扫描说明数据已经在内存里，旧配置的迁移在 LoadConfig 那边已经做过了。
+        NormalizeAfterLoad(kConfigVersion);
 
         FilterUIItems();
 
@@ -1245,37 +1802,9 @@ public class UIEditorManagerWindow : EditorWindow
             AddItemToLayer(item);
         }
 
-        FilterUIItems();
-    }
-
-    void AutoSortByLayer()
-    {
-        // 为每个层级的UI分配连续排序值
-        var layerGroups = allUIItems.GroupBy(i => i.uiLayer)
-                                   .OrderBy(g => g.Key);
-
-        int baseOrder = 0;
-        foreach (var group in layerGroups)
-        {
-            int orderInGroup = 0;
-            foreach (var item in group.OrderBy(i => i.prefabName))
-            {
-                item.sortOrder = baseOrder + orderInGroup * 10;
-                orderInGroup++;
-            }
-            baseOrder += 1000;
-        }
-
-        // 重新分组以确保正确显示
-        foreach (var layer in layerItems.Keys.ToList())
-        {
-            layerItems[layer].Clear();
-        }
-
-        foreach (var item in allUIItems)
-        {
-            AddItemToLayer(item);
-        }
+        // 层级重新识别过了，旧 order 属于旧层区间，全部作废重发
+        ReassignAllOrders(allUIItems.OrderBy(i => i.uiLayer).ThenBy(i => i.prefabName).ToList());
+        MarkDirty();
 
         FilterUIItems();
     }
@@ -1295,14 +1824,378 @@ public class UIEditorManagerWindow : EditorWindow
     // 每个层级一个主题色（色条/圆点/统计chip 用）—— 走 UILayers(读 UILayerConfig 的 color)
     Color LayerColor(int layer) => UILayers.LayerColor(layer);
 
+    // ========== 序号占用模型 ==========
+    // 一个界面 P 占住闭区间 [P.order, P.order + P.thickness]；thickness = 0 就只占 order 自己。
+    // 下面这组方法是「发号 / 手填 / 挤位」三个算法共用的底座，只读 allUIItems，不改任何数据。
+
+    /// <summary>「还没发过号」的标记。只在扫描/迁移的中间态出现，发完号立刻被覆盖，不会落进 json。</summary>
+    private const int kUnassignedOrder = int.MinValue;
+
+    /// <summary>本层已发过号的界面，按 order 升序。exclude 用来把「正在被移动的那一行」临时摘出占用。</summary>
+    List<UIItem> LayerItemsByOrder(int layer, UIItem exclude = null)
+    {
+        return allUIItems
+            .Where(i => i.uiLayer == layer && i.order != kUnassignedOrder && i != exclude)
+            .OrderBy(i => i.order)
+            .ToList();
+    }
+
+    /// <summary>
+    /// 和这一行抢号的另一行；没有就返回 null。重叠 = 两个 [order, order + thickness] 有交集。
+    /// 序号全自动维护之后正常操作不会再产生重叠，这里是兜底：万一哪天又出现，列表上能看见，
+    /// 而不是只能靠一个个数号发现。
+    /// </summary>
+    UIItem OverlapPartner(UIItem item)
+    {
+        if (item.order == kUnassignedOrder) { return null; }
+
+        int from = item.order;
+        int to = item.order + Mathf.Max(0, item.thickness);
+        foreach (var i in allUIItems)
+        {
+            if (i == item || i.uiLayer != item.uiLayer || i.order == kUnassignedOrder) { continue; }
+            if (from <= i.order + Mathf.Max(0, i.thickness) && i.order <= to) { return i; }
+        }
+        return null;
+    }
+
+    /// <summary>这一行是否越出所在层的 order 区间。越界行在列表里标红，生成常量时跳过。</summary>
+    bool IsOrderOutOfRange(UIItem item)
+    {
+        if (item.order == kUnassignedOrder) { return true; }
+        return item.order < UILayers.StartOrder(item.uiLayer)
+            || item.order + Mathf.Max(0, item.thickness) > UILayers.EndOrder(item.uiLayer);
+    }
+
+    // ========== 序号：全自动推导 ==========
+    //
+    // 序号不给人填。它是算出来的：同一层按先后顺序，从层区间起点开始一个挨一个排，
+    // 每个界面占 thickness + 1 个号。能调的只有两样 —— 先后顺序（拖动 / 上移下移）和厚度。
+    // 任何一种改动之后都整层重排，所以列表里永远不会出现空洞、重叠，也不需要谁去手算号。
+
+    /// <summary>
+    /// 按给定的先后顺序重排一层：从区间起点开始挨个发号。
+    /// 装不下就一个字段都不改，原因写进 <paramref name="error"/> —— 宁可整个操作失败，
+    /// 也不能排一半留下半截越界的数据。
+    /// </summary>
+    bool TryRenumberLayer(int layer, List<UIItem> sequence, out string error)
+    {
+        error = null;
+
+        int start = UILayers.StartOrder(layer);
+        int end = UILayers.EndOrder(layer);
+        int need = sequence.Sum(i => Mathf.Max(0, i.thickness) + 1);
+
+        if (need > end - start + 1)
+        {
+            error = $"「{GetLayerName(layer)}」装不下了：{sequence.Count} 个界面连厚度要占 {need} 个号，" +
+                    $"区间 {start} – {end} 只有 {end - start + 1} 个\n" +
+                    "请在 UILayerConfig 里调大本层区间，或者把部分界面挪到别的层、调小厚度。";
+            return false;
+        }
+
+        int n = start;
+        foreach (var it in sequence)
+        {
+            it.order = n;
+            n += Mathf.Max(0, it.thickness) + 1;
+        }
+
+        MarkDirty();
+        return true;
+    }
+
+    /// <summary>按当前先后顺序重排一层。顺序取自现在的 order 升序，所以这个操作是幂等的。</summary>
+    bool CompactLayer(int layer, out string error)
+    {
+        List<UIItem> items = LayerItemsByOrder(layer);
+        if (items.Count == 0) { error = null; return true; }
+
+        bool ok = TryRenumberLayer(layer, items, out error);
+        Repaint();
+        return ok;
+    }
+
+    /// <summary>重排一层，失败只提示不抛错。给那些「顺手重排一下」的调用点用。</summary>
+    void CompactLayer(int layer)
+    {
+        if (CompactLayer(layer, out string error)) { return; }
+
+        ShowNotification(new GUIContent("⚠ " + error.Split('\n')[0]));
+        Debug.LogWarning($"[NRFramework] 重排层级失败：{error}");
+    }
+
+    /// <summary>本层末尾之后的第一个空号；空层就是区间起点。新界面接在这里。</summary>
+    int AppendToLayerEnd(UIItem item)
+    {
+        int layer = item.uiLayer;
+        int start = UILayers.StartOrder(layer);
+        int end = UILayers.EndOrder(layer);
+
+        int n = start;
+        foreach (var other in LayerItemsByOrder(layer, item))
+        {
+            n = Mathf.Max(n, other.order + Mathf.Max(0, other.thickness) + 1);
+        }
+
+        if (n + Mathf.Max(0, item.thickness) > end)
+        {
+            Debug.LogError($"[NRFramework] 层「{GetLayerName(layer)}」的区间 [{start}, {end}] 已经放不下 " +
+                           $"{item.prefabName}（需要 {Mathf.Max(0, item.thickness) + 1} 个连续号）。" +
+                           "该项会标红且不生成常量，请在 UILayerConfig 里调大本层区间，或调小面板的厚度。");
+        }
+        return n;
+    }
+
+    /// <summary>把 src 插到 dst 前面（同层），然后整层重排。拖动落点走这里。</summary>
+    void MoveItemBefore(UIItem src, UIItem dst)
+    {
+        if (src == dst || src.uiLayer != dst.uiLayer) { return; }
+
+        List<UIItem> seq = LayerItemsByOrder(src.uiLayer);
+        seq.Remove(src);
+
+        int at = seq.IndexOf(dst);
+        if (at < 0) { return; }
+
+        seq.Insert(at, src);
+        ApplySequence(src.uiLayer, seq);
+    }
+
+    /// <summary>在本层内把一行上移/下移一格。step = -1 上移，+1 下移。</summary>
+    void MoveItemByStep(UIItem item, int step)
+    {
+        List<UIItem> seq = LayerItemsByOrder(item.uiLayer);
+        int at = seq.IndexOf(item);
+        int to = at + step;
+        if (at < 0 || to < 0 || to >= seq.Count) { return; }
+
+        seq[at] = seq[to];
+        seq[to] = item;
+        ApplySequence(item.uiLayer, seq);
+    }
+
+    /// <summary>按新顺序重排一层；排不下就提示并整体放弃（此时 order 一个都没动）。</summary>
+    void ApplySequence(int layer, List<UIItem> seq)
+    {
+        if (!TryRenumberLayer(layer, seq, out string error))
+        {
+            ShowNotification(new GUIContent("⚠ " + error.Split('\n')[0]));
+            Debug.LogWarning($"[NRFramework] 调序没生效：{error}");
+            return;
+        }
+        Repaint();
+    }
+
+    // ========== 厚度：写回预制体 ==========
+
+    /// <summary>
+    /// 列表里改厚度的入口。厚度的权威来源是预制体，所以要写回去；厚度一变，本层的号全要重算。
+    /// 顺序很讲究：先确认本层还装得下 → 再写预制体 → 最后重排。
+    /// 任何一步失败都整体放弃，不留「预制体改了但序号没动」这种对不上的状态。
+    /// </summary>
+    void SetThicknessByHand(UIItem item, int typed)
+    {
+        int newThickness = Mathf.Max(0, typed);   //负厚度会让「占 thickness + 1 个号」变成占 0 个，直接夹掉
+        if (newThickness == item.thickness) { return; }
+
+        int oldThickness = item.thickness;
+        item.thickness = newThickness;
+
+        //容量预检。放在写预制体之前 —— 先写了再发现排不下，预制体和配置就对不上了
+        int layer = item.uiLayer;
+        int need = LayerItemsByOrder(layer).Sum(i => Mathf.Max(0, i.thickness) + 1);
+        int capacity = UILayers.EndOrder(layer) - UILayers.StartOrder(layer) + 1;
+        if (need > capacity)
+        {
+            item.thickness = oldThickness;
+            string error = $"加到 {newThickness} 之后「{GetLayerName(layer)}」要占 {need} 个号，超过区间容量 {capacity}";
+            ShowNotification(new GUIContent("⚠ " + error));
+            Debug.LogWarning($"[NRFramework] 厚度没改成：{error}。请调大本层区间，或把部分界面挪到别的层。");
+            return;
+        }
+
+        if (!WriteThicknessToPrefab(item.prefabPath, newThickness))
+        {
+            item.thickness = oldThickness;
+            ShowNotification(new GUIContent("⚠ 写入预制体失败，详见 Console"));
+            return;
+        }
+
+        CompactLayer(layer);
+        Repaint();
+    }
+
+    /// <summary>把厚度写进预制体根节点的 UIPanelBehaviour。走 LoadPrefabContents，不碰场景里的实例。</summary>
+    bool WriteThicknessToPrefab(string prefabPath, int thickness)
+    {
+        if (string.IsNullOrEmpty(prefabPath)) { return false; }
+
+        GameObject root = null;
+        try
+        {
+            root = PrefabUtility.LoadPrefabContents(prefabPath);
+
+            UIPanelBehaviour pb = root.GetComponent<UIPanelBehaviour>();
+            if (pb == null)
+            {
+                Debug.LogError($"[NRFramework] 预制体 \"{prefabPath}\" 根节点上没有 UIPanelBehaviour，厚度没写进去。");
+                return false;
+            }
+
+            //m_Thickness 是 private [SerializeField]，只能走 SerializedObject 改
+            var so = new SerializedObject(pb);
+            so.FindProperty("m_Thickness").intValue = thickness;
+            so.ApplyModifiedPropertiesWithoutUndo();
+
+            PrefabUtility.SaveAsPrefabAsset(root, prefabPath);
+            return true;
+        }
+        catch (System.Exception e)
+        {
+            Debug.LogError($"[NRFramework] 写入预制体 \"{prefabPath}\" 的厚度失败：{e.Message}");
+            return false;
+        }
+        finally
+        {
+            //LoadPrefabContents 开的是一个隐藏场景，不卸会一直挂着
+            if (root != null) { PrefabUtility.UnloadPrefabContents(root); }
+        }
+    }
+
+    // ========== 读入：厚度回读 / 旧配置迁移 / 跳转ID 发号 ==========
+
+    /// <summary>
+    /// 从预制体回读 thickness，以预制体为准（json 里存的那份只是镜像）。
+    /// 这里用根节点 GetComponent 而不是 GetComponentInChildren，是为了和运行时 UIView.CreateAsync 取组件的方式保持一致 ——
+    /// 否则挂在子节点上的 Behaviour 在编辑器里能读出厚度，运行时却根本创建不出面板。
+    /// </summary>
+    /// <returns>有没有任何一行的厚度被改过。</returns>
+    bool SyncThicknessFromPrefabs()
+    {
+        bool changed = false;
+        foreach (var item in allUIItems)
+        {
+            if (string.IsNullOrEmpty(item.prefabPath)) { continue; }
+
+            GameObject prefab = AssetDatabase.LoadAssetAtPath<GameObject>(item.prefabPath);
+            if (prefab == null) { continue; }
+
+            UIPanelBehaviour pb = prefab.GetComponent<UIPanelBehaviour>();
+            if (pb == null) { continue; }
+
+            int t = Mathf.Max(0, pb.thickness);
+            if (t != item.thickness) { item.thickness = t; changed = true; }
+        }
+        return changed;
+    }
+
+    /// <summary>
+    /// 旧配置迁移：给每一层按当前的先后顺序重新发号。
+    /// configVersion 0（只有废弃的 sortOrder）和 1（层级区间加宽前发的号）都走这里。
+    /// </summary>
+    void MigrateToOrderModel()
+    {
+        // 排序键按「层 → 旧序号 → 旧排序值 → 名字」。
+        // v1 配置里 order 是有意义的，用它才能保住开发者手工排好的先后；
+        // v0 配置里 order 全是 0，自然落到 sortOrder 上。
+        ReassignAllOrders(allUIItems
+            .OrderBy(i => i.uiLayer)
+            .ThenBy(i => i.order)
+            .ThenBy(i => i.sortOrder)
+            .ThenBy(i => i.prefabName)
+            .ToList());
+
+        foreach (var it in allUIItems) { it.sortOrder = 0; }   //旧字段作废，别留着误导人
+
+        MarkDirty();
+        Debug.Log($"[NRFramework] 配置已按当前层级区间重新发号（{allUIItems.Count} 个界面，层内先后顺序保持不变）。记得点【保存配置】写回 json。");
+    }
+
+    /// <summary>
+    /// 作废所有界面的 order，按给定顺序逐个重发。整层换位（迁移、重置层级）才用，日常改一行不要走这里。
+    /// <paramref name="ordered"/> 必须覆盖 allUIItems 的全部元素，漏掉的会停在「未发号」状态。
+    /// </summary>
+    void ReassignAllOrders(List<UIItem> ordered)
+    {
+        foreach (var it in allUIItems) { it.order = kUnassignedOrder; }
+
+        //每层一个游标，按给定顺序挨个往后排
+        var cursor = new Dictionary<int, int>();
+        foreach (var it in ordered)
+        {
+            int layer = it.uiLayer;
+            if (!cursor.TryGetValue(layer, out int n)) { n = UILayers.StartOrder(layer); }
+
+            it.order = n;
+            cursor[layer] = n + Mathf.Max(0, it.thickness) + 1;
+
+            if (n + Mathf.Max(0, it.thickness) > UILayers.EndOrder(layer))
+            {
+                Debug.LogError($"[NRFramework] 层「{GetLayerName(layer)}」的区间 " +
+                               $"[{UILayers.StartOrder(layer)}, {UILayers.EndOrder(layer)}] 放不下 {it.prefabName}，" +
+                               "该项会标红且不生成常量。请在 UILayerConfig 里调大本层区间，或调小面板的厚度。");
+            }
+        }
+    }
+
+    /// <summary>给没有 jumpId 的界面发号。已经有号的照读不动，删界面也不回收号。</summary>
+    void AssignMissingJumpIds()
+    {
+        bool changed = false;
+        foreach (var item in allUIItems)
+        {
+            if (item.jumpId >= kFirstJumpId) { continue; }
+            item.jumpId = nextJumpId;
+            nextJumpId++;
+            changed = true;
+        }
+        if (changed) { MarkDirty(); }
+    }
+
+    /// <summary>
+    /// 读配置 / 扫描之后统一补齐：厚度回读 → 旧配置迁移 → 给没号的发号 → 跳转ID 发号。
+    /// </summary>
+    void NormalizeAfterLoad(int loadedConfigVersion)
+    {
+        //必须先回读厚度：发号要按 [order, order + thickness] 占位，厚度不对就会发出重叠的号
+        SyncThicknessFromPrefabs();
+
+        if (loadedConfigVersion < kConfigVersion)
+        {
+            MigrateToOrderModel();
+        }
+        else
+        {
+            //新扫描进来的界面还是未发号状态，接在各自层的末尾
+            foreach (var it in allUIItems.Where(i => i.order == kUnassignedOrder).ToList())
+            {
+                it.order = AppendToLayerEnd(it);
+                MarkDirty();
+            }
+        }
+
+        AssignMissingJumpIds();
+    }
+
     // ========== 配置保存和加载 ==========
 
     void SaveConfig()
     {
+        //【已废弃】发号游标。序号改成按「先后顺序 + 厚度」现算之后就不需要记游标了，
+        //这里写个空表只是为了让旧版本读到这个文件时不至于炸。
+        var autoStates = new List<UILayerAutoState>();
+
         UIConfigData config = new UIConfigData
         {
+            configVersion = kConfigVersion,
             uiItems = allUIItems,
             scanPaths = customScanPaths,
+            layerAutoStates = autoStates,
+            nextJumpId = nextJumpId,
+            csvExportPath = csvExportPath,
+            csvReservedRows = csvReservedRows,
+            csvReservedCols = csvReservedCols,
             exportTime = System.DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
             totalCount = allUIItems.Count
         };
@@ -1340,6 +2233,15 @@ public class UIEditorManagerWindow : EditorWindow
             allUIItems = config.uiItems ?? new List<UIItem>();
             customScanPaths = config.scanPaths ?? new List<string>();
 
+            // config.layerAutoStates 是废弃字段，读进来直接丢掉：序号现在是算出来的，不再有游标
+            // 旧文件没有 nextJumpId，JsonUtility 不会赋值，字段初始化器留下的就是 kFirstJumpId。
+            // 但人为把它改小于起始号也不该接受，统一夹一下。
+            nextJumpId = Mathf.Max(kFirstJumpId, config.nextJumpId);
+
+            csvExportPath = config.csvExportPath ?? "";
+            csvReservedRows = Mathf.Max(0, config.csvReservedRows);
+            csvReservedCols = Mathf.Max(0, config.csvReservedCols);
+
             // 已存进配置的都算"已确认"(既兼容旧json无此字段，也符合"存过=你确认过")
             foreach (var it in allUIItems) it.layerConfirmed = true;
 
@@ -1354,6 +2256,9 @@ public class UIEditorManagerWindow : EditorWindow
             {
                 AddItemToLayer(item);
             }
+
+            // 厚度以预制体为准；configVersion 比当前低的旧文件在这里一次性迁移到序号模型
+            NormalizeAfterLoad(config.configVersion);
 
             FilterUIItems();
             Debug.Log($"配置加载完成: {allUIItems.Count} 个UI项");
@@ -1433,6 +2338,9 @@ public class UIEditorManagerWindow : EditorWindow
 
         int constantIndex = 0;
 
+        // 序号越界被跳过的项，攒起来最后一次性报出来（逐个 LogError 会把 Console 刷爆）
+        var _outOfRange = new List<string>();
+
         // 准备字典数据
         var uiPathDictEntries = new List<string>();
         var uiLayerDictEntries = new List<string>();
@@ -1444,9 +2352,18 @@ public class UIEditorManagerWindow : EditorWindow
             sb.AppendLine($"    // ===== {layerName} ({layerGroup.Key}) ===== //");
             sb.AppendLine();
 
-            // 该层级下的所有UI
-            foreach (var item in layerGroup.OrderBy(i => i.sortOrder).ThenBy(i => i.prefabName))
+            // 该层级下的所有UI，按 Canvas 序号升序
+            foreach (var item in layerGroup.OrderBy(i => i.order == kUnassignedOrder ? int.MaxValue : i.order).ThenBy(i => i.prefabName))
             {
+                // 序号越界的项不生成：它的 sortingOrder 落在本层区间之外，真拿去开界面会串到别的层上。
+                // 宁可编译期就报"找不到这个常量"，也不要等到线上才发现界面盖错了层。
+                if (IsOrderOutOfRange(item))
+                {
+                    _outOfRange.Add($"{item.prefabPath}（序号 {(item.order == kUnassignedOrder ? "未发号" : item.order.ToString())}，" +
+                                    $"厚度 {item.thickness}，{layerName}区间 [{UILayers.StartOrder(item.uiLayer)}, {UILayers.EndOrder(item.uiLayer)}]）");
+                    continue;
+                }
+
                 // 生成变量名（保持与预制体名称相同，移除文件扩展名）
                 string variableName = GetVariableName(item.prefabName);
                 string enumName = UILayers.EngName(item.uiLayer);
@@ -1456,6 +2373,8 @@ public class UIEditorManagerWindow : EditorWindow
                 sb.AppendLine($"    /// 路径: {item.prefabPath}");
                 sb.AppendLine($"    /// 层级: {layerName}");
                 sb.AppendLine($"    /// 层级值: {item.uiLayer}");
+                sb.AppendLine($"    /// 序号: {item.order}  厚度: {item.thickness}  (占用 {item.order}~{item.order + item.thickness})");
+                sb.AppendLine($"    /// 跳转ID: {item.jumpId}");
                 sb.AppendLine($"    /// </summary>");
 
                 // 路径常量 - 使用 预制体名_UIPanel 格式
@@ -1463,6 +2382,15 @@ public class UIEditorManagerWindow : EditorWindow
 
                 // 层级常量 - 使用 预制体名_UIlayer 格式
                 sb.AppendLine($"    public const int {variableName}_UIlayer = {item.uiLayer};");
+
+                // 根 Canvas 的 sortingOrder —— 开界面时传给 CreatePanelAsync 的第 3 个参数
+                sb.AppendLine($"    public const int {variableName}_Order = {item.order};");
+
+                // 本面板额外预留的层数
+                sb.AppendLine($"    public const int {variableName}_Thickness = {item.thickness};");
+
+                // 跳转ID，和序号无关，策划表里用这个当主键
+                sb.AppendLine($"    public const int {variableName}_JumpId = {item.jumpId};");
 
                 sb.AppendLine();
 
@@ -1505,16 +2433,33 @@ public class UIEditorManagerWindow : EditorWindow
         Debug.Log($"文件路径: {UI_PATH_CONSTANTS_FILE}");
         Debug.Log($"生成常量数量: {constantIndex}");
         if (_skipped > 0) Debug.LogWarning($"[UI管理器] 有 {_skipped} 个 UI 因层级已失效被跳过(未生成常量)，请到待确认区重选层级后再生成。");
+        if (_outOfRange.Count > 0)
+        {
+            Debug.LogError($"[UI管理器] 有 {_outOfRange.Count} 个 UI 的序号超出所在层级的区间，已跳过(未生成常量)：\n  " +
+                           string.Join("\n  ", _outOfRange) +
+                           "\n请在 UI 管理器里把这些界面的序号改回区间内，或在 UILayerConfig 里调大对应层级的区间。");
+        }
         Debug.Log($" 生成字典: UIPathDictionary (数量: {uiPathDictEntries.Count}), UILayerDictionary (数量: {uiLayerDictEntries.Count})");
 
-        EditorUtility.DisplayDialog("生成成功",
+        EditorUtility.DisplayDialog(_outOfRange.Count > 0 ? "生成完成（有跳过项）" : "生成成功",
             $"UI路径常量生成完成！\n\n" +
             $"文件: {UI_PATH_CONSTANTS_FILE}\n" +
             $"生成常量数量: {constantIndex}\n" +
+            (_outOfRange.Count > 0 ? $"⚠ 序号越界被跳过: {_outOfRange.Count} 个（详见 Console）\n" : "") +
             $"生成字典: UIPathDictionary ({uiPathDictEntries.Count}项)\n" +
             $"        UILayerDictionary ({uiLayerDictEntries.Count}项)\n" +
             $"生成时间: {System.DateTime.Now:HH:mm:ss}",
             "确定");
+    }
+
+    // ========== 导出策划表页 ==========
+
+    void DrawExportPage()
+    {
+        GUILayout.Space(10);
+        GUILayout.Label("导出策划表配置", EditorStyles.boldLabel);
+        EditorGUILayout.Space(6);
+        EditorGUILayout.HelpBox("导出功能还没实现。\n当前界面数：" + allUIItems.Count, MessageType.Info);
     }
 
     // 辅助函数：获取变量名（保持与预制体名称相同，移除文件扩展名）

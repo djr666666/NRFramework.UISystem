@@ -52,6 +52,20 @@ namespace NRFramework
             return (i >= 0 && i < l.Count && !string.IsNullOrEmpty(l[i].displayName)) ? l[i].displayName : EngName(i);
         }
 
+        /// <summary>该层 sortingOrder 区间起点（闭区间左端）。下标非法时回 0。</summary>
+        public static int StartOrder(int i)
+        {
+            var l = Layers();
+            return (i >= 0 && i < l.Count) ? l[i].startOrder : 0;
+        }
+
+        /// <summary>该层 sortingOrder 区间终点（闭区间右端，这个号本身可用）。下标非法时回 0。</summary>
+        public static int EndOrder(int i)
+        {
+            var l = Layers();
+            return (i >= 0 && i < l.Count) ? l[i].endOrder : 0;
+        }
+
         /// <summary>层级颜色（SO 的 color）。</summary>
         public static Color LayerColor(int i)
         {
