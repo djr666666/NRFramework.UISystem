@@ -2,6 +2,20 @@
 
 本文件记录每个版本的变化。版本号规则遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.2.0] - 2026-12-10
+
+### 新增
+
+- 生成 `UIInfo` 结构体和两份查询表：`UIInfoDictionary`（按预制体名查）、`UIInfoByJumpId`（按跳转ID 查）。值里一次带齐路径 / 层级 / 序号 / 厚度 / 跳转ID，开面板不用再查两次字典，也终于拿得到序号。
+  - 按类型开面板（代码里写死要开哪个界面）用 `UIInfoDictionary`，编译期检查、无反射。
+  - 按跳转ID 开面板（界面由策划表决定，如红点 / 公告 / 引导指向）用 `UIInfoByJumpId`。ID 只能查到数据查不到类型，而 `CreatePanelAsync<T>` 是泛型方法，所以这条路需要反射拿 `Type` —— README「封装一个好用的开面板方法」一节给了两种完整写法和 IL2CPP 裁剪的注意事项。
+- 生成前新增**跳转ID 重复校验**。`UIInfoByJumpId` 是字典初始化器，重复键会在静态构造时抛 `ArgumentException`，让整个 `UIPathConstants` 不可用且报错指不到源头。改为生成前拦下并列出冲突的预制体。正常发号不会重复，手工改过 `UIConfig.json` 才会。
+
+### 变更
+
+- `UIPathDictionary` / `UILayerDictionary` 保留不动，老代码不受影响；新代码建议改用 `UIInfoDictionary`。
+- README 的 `OpenUI_Local<T>` 示例改为传 `info.order`。**原来的写法没传 sortingOrder**，走的是运行时自动发号，UI 管理器里排好的序号到不了 Canvas 上。
+
 ## [1.1.0] - 2026-12-10
 
 本版主题：**面板叠放顺序（sortingOrder）从「运行时碰运气」变成「编辑期可配、可视」**。

@@ -1,5 +1,5 @@
 {
-    "configVersion": 2,
+    "configVersion": 3,
     "uiItems": [
         {
             "guid": "55ae599e2254bcd46be4a612f2ebc1d5",
@@ -36,7 +36,7 @@
             "isActive": true,
             "sortOrder": 0,
             "layerConfirmed": true,
-            "order": 1111,
+            "order": 1106,
             "thickness": 0,
             "jumpId": 10001,
             "graphicCount": 5,
@@ -61,7 +61,7 @@
             "isActive": true,
             "sortOrder": 0,
             "layerConfirmed": true,
-            "order": 1103,
+            "order": 1102,
             "thickness": 0,
             "jumpId": 10002,
             "graphicCount": 5,
@@ -86,7 +86,7 @@
             "isActive": true,
             "sortOrder": 0,
             "layerConfirmed": true,
-            "order": 1102,
+            "order": 1101,
             "thickness": 0,
             "jumpId": 10003,
             "graphicCount": 5,
@@ -111,8 +111,8 @@
             "isActive": true,
             "sortOrder": 0,
             "layerConfirmed": true,
-            "order": 1104,
-            "thickness": 0,
+            "order": 1103,
+            "thickness": 2,
             "jumpId": 10004,
             "graphicCount": 5,
             "imageCount": 3,
@@ -130,16 +130,11 @@
     "scanPaths": [
         "Assets/Prefabs"
     ],
-    "layerAutoStates": [
-        {
-            "layerId": 4,
-            "nextAutoOrder": 1112
-        }
-    ],
+    "layerAutoStates": [],
     "nextJumpId": 10005,
     "csvExportPath": "",
     "csvReservedRows": 3,
     "csvReservedCols": 1,
-    "exportTime": "2026-12-10 23:08:08",
+    "exportTime": "2026-12-10 23:35:06",
     "totalCount": 5
 }

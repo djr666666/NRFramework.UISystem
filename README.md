@@ -54,7 +54,7 @@ https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework
 ```json
 "com.nrframework.uisystem": "https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework"
 ```
-指定版本用 tag：`…NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.1.0`
+指定版本用 tag：`…NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.2.0`
 
 > **前提**：本机装了 **Git**（UPM 拉 git 包依赖系统 git，没装会报 `Cannot find git`）。资源加载默认走编辑器 AssetDatabase 即可跑，**YooAsset 是可选项**，上线 / 打包前再按需接（见「换资源加载器」）。
 >
@@ -299,7 +299,26 @@ Game.Instance.uiRoots[UIPathConstants.Pnl_Main_UIlayer].uI
 
 > **越出本层区间、或者和别的界面抢号的界面不会生成常量**，生成时会在 Console 里逐条列出来。
 > 不传 `_Order` 的话面板仍按「打开顺序依次叠放」走运行时自动发号，管理器里排的序号不生效。
-还生成 `UIPathDictionary` / `UILayerDictionary` 供按名查。
+还生成四份查询表：
+
+| 表 | 键 | 值 | 用途 |
+|---|---|---|---|
+| `UIInfoDictionary` | 预制体名 | `UIInfo` | **推荐**。一次查到路径 / 层级 / 序号 / 厚度 / 跳转ID |
+| `UIInfoByJumpId` | 跳转ID | `UIInfo` | 策划表配的跳转、红点指向、引导指向 |
+| `UIPathDictionary` | 预制体名 | 路径 | 旧接口，保留兼容 |
+| `UILayerDictionary` | 预制体名 | 层级枚举 | 旧接口，保留兼容 |
+
+```csharp
+public readonly struct UIInfo
+{
+    public readonly string name;       // 预制体名，也是 xxx_Temp 去掉后缀的部分
+    public readonly string path;
+    public readonly int layer;         // 层级下标，拿去索引 Game.Instance.uiRoots
+    public readonly int order;         // 根 Canvas 的 sortingOrder
+    public readonly int thickness;
+    public readonly int jumpId;
+}
+```
 
 ---
 ---
@@ -684,18 +703,29 @@ root.SetPanelVisible<Pnl_Main_Temp>(false);  // 只隐藏不销毁
 ```
 
 ### 4. 封装一个好用的开面板方法（异步回调版）
+
+有两种封装，**按场景选**，不冲突，可以都留着。
+
+#### 方式 A：按类型开（代码里知道要开哪个界面）
+
+编译期检查、不用反射，**日常首选**。
+
 ```csharp
-// 结合本地 UI 编辑器生成的 UIPathConstants，按类型名自动取层级 + 路径。
+// 结合本地 UI 编辑器生成的 UIPathConstants，按类型名自动取层级 + 路径 + 序号。
 // 加载是异步的，所以封装也走回调：拿到 panel 后在回调里 Init。
 public static void OpenUI_Local<T>(Action<T> onCreated = null) where T : UIPanel
 {
     var csName = typeof(T).Name;
-    string result = csName.Replace("_Temp", "");
-    int panelType = (int)UIPathConstants.UILayerDictionary[result];
-    var uiroot = Game.Instance.uiRoots[panelType];
-    var path = UIPathConstants.UIPathDictionary[result];
+    string key = csName.Replace("_Temp", "");
+    if (!UIPathConstants.UIInfoDictionary.TryGetValue(key, out var info))
+    {
+        Debug.LogError($"[UI] 没有 {key} 的记录，先到 UI 管理器扫描并生成路径常量");
+        return;
+    }
 
-    uiroot.uI.CreatePanelAsync<T>(csName, path, (ok, panel) =>
+    var uiroot = Game.Instance.uiRoots[info.layer];
+    // 传 info.order：不传的话会走运行时自动发号，管理器里排的序号不生效
+    uiroot.uI.CreatePanelAsync<T>(csName, info.path, info.order, (ok, panel) =>
     {
         if (!ok || panel == null) return;
         panel.gameObject.transform.SetParent(uiroot.obj.transform);
@@ -706,6 +736,60 @@ public static void OpenUI_Local<T>(Action<T> onCreated = null) where T : UIPanel
 // 调用：
 OpenUI_Local<Pnl_Main_Temp>(p => p.Init(/* ... */));
 ```
+
+#### 方式 B：按跳转ID 开（界面由数据决定）
+
+策划在表里配一个 ID 就能跳任意界面，适合**红点、公告跳转、新手引导指向、活动入口**这类场景。
+
+代价是**要反射**：ID 只能查到数据，查不到 `Pnl_Main_Temp` 这个类型，而 `CreatePanelAsync<T>` 是泛型方法，
+必须先把类型找回来。
+
+```csharp
+// 跳转ID → 开界面。类名约定 = 预制体名 + "_Temp"。
+public static void OpenUI_ById(int jumpId)
+{
+    if (!UIPathConstants.UIInfoByJumpId.TryGetValue(jumpId, out var info))
+    {
+        Debug.LogError($"[UI] 跳转ID {jumpId} 查不到界面，检查策划表或重新生成路径常量");
+        return;
+    }
+
+    // 面板逻辑类和调用方在同一个程序集时这样找得到；分了程序集要带程序集名，
+    // 或者自己维护一张 名字 → Type 的表
+    var type = Type.GetType(info.name + "_Temp");
+    if (type == null)
+    {
+        Debug.LogError($"[UI] 找不到类型 {info.name}_Temp（类名没按约定？被 IL2CPP 裁剪了？）");
+        return;
+    }
+
+    var uiroot = Game.Instance.uiRoots[info.layer];
+
+    // 要的是 CreatePanelAsync<T>(string panelId, string path, int sortingOrder, Action<bool,T> cb)。
+    // 回调类型是 Action<bool,T>（带方法自己的泛型参数），所以不能用 GetMethod(name, types) 按类型匹配，
+    // 只能先筛出泛型定义再 MakeGenericMethod。
+    var method = typeof(UIRoot).GetMethods()
+        .First(m => m.Name == nameof(UIRoot.CreatePanelAsync)
+                 && m.IsGenericMethodDefinition
+                 && m.GetParameters().Length == 4
+                 && m.GetParameters()[2].ParameterType == typeof(int));
+
+    // 回调传 null 就行；要在回调里做事的话，得按 Action<bool, 具体类型> 构造一个委托
+    method.MakeGenericMethod(type)
+          .Invoke(uiroot.uI, new object[] { type.Name, info.path, info.order, null });
+}
+
+// 调用：
+OpenUI_ById(10000);
+```
+
+> **IL2CPP 注意**：`Type.GetType` 找的类如果代码里没被直接引用过，可能被裁剪掉。
+> 给这些面板类加 `[UnityEngine.Scripting.Preserve]`，或在 `link.xml` 里保住所在程序集。
+> 想完全避开反射，就自己维护一张 `Dictionary<int, Action>`，每项显式调 `OpenUI_Local<具体类型>()` ——
+> 多写几行，换来编译期检查和零裁剪风险。
+
+> 两种方式产出的面板完全一样，区别只在"界面是代码写死的还是数据配的"。
+> **只有 B 需要反射**，所以如果你的项目没有数据驱动跳转的需求，用 A 就够了。
 
 **关闭 / 显隐 / 判断是否打开**——这三个操作的都是**已经加载进内存的面板**（查字典、`SetActive`、`Destroy`），
 不涉及资源加载，所以**都是同步的，不需要回调**。取层级 / uiroot 的写法和 `OpenUI_Local` 完全一致：

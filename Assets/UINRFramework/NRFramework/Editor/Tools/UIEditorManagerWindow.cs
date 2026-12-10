@@ -2297,6 +2297,28 @@ public class UIEditorManagerWindow : EditorWindow
             return;
         }
 
+        // 跳转ID 重复校验。UIInfoByJumpId 是字典初始化器，重复键会在静态构造里抛 ArgumentException，
+        // 那时候整个 UIPathConstants 都用不了，报错还指不到源头 —— 必须在生成前拦下。
+        // 正常发号不会重复，手工编辑过 UIConfig.json 才可能出现。
+        var dupIds = allUIItems
+            .Where(i => i.isActive)
+            .GroupBy(i => i.jumpId)
+            .Where(g => g.Count() > 1)
+            .ToList();
+        if (dupIds.Count > 0)
+        {
+            var sbId = new StringBuilder("以下界面的跳转ID 重复，会让生成的字典在运行时抛异常，请先改掉再生成：\n");
+            foreach (var g in dupIds)
+            {
+                sbId.AppendLine($"\n【ID {g.Key}】×{g.Count()}");
+                foreach (var it in g) { sbId.AppendLine($"    {it.prefabPath}"); }
+            }
+            sbId.AppendLine("\n跳转ID 由管理器自动发放、正常不会重复；出现重复一般是手工改过 UIConfig.json。");
+            Debug.LogError($"[UI管理器] 生成中止：跳转ID 重复\n{sbId}");
+            EditorUtility.DisplayDialog("跳转ID 重复，已中止生成", sbId.ToString(), "确定");
+            return;
+        }
+
         StringBuilder sb = new StringBuilder();
 
         // 文件头部
@@ -2344,6 +2366,8 @@ public class UIEditorManagerWindow : EditorWindow
         // 准备字典数据
         var uiPathDictEntries = new List<string>();
         var uiLayerDictEntries = new List<string>();
+        var uiInfoByNameEntries = new List<string>();
+        var uiInfoByIdEntries = new List<string>();
 
         foreach (var layerGroup in groupedByLayer)
         {
@@ -2398,6 +2422,11 @@ public class UIEditorManagerWindow : EditorWindow
                 uiPathDictEntries.Add($"            {{ \"{variableName}\", {variableName}_UIPanel }}");
                 uiLayerDictEntries.Add($"            {{ \"{variableName}\", UILayer.{enumName} }}");
 
+                string info = $"new UIInfo(\"{variableName}\", {variableName}_UIPanel, {variableName}_UIlayer, " +
+                              $"{variableName}_Order, {variableName}_Thickness, {variableName}_JumpId)";
+                uiInfoByNameEntries.Add($"            {{ \"{variableName}\", {info} }}");
+                uiInfoByIdEntries.Add($"            {{ {variableName}_JumpId, {info} }}");
+
                 constantIndex++;
             }
 
@@ -2416,6 +2445,43 @@ public class UIEditorManagerWindow : EditorWindow
         sb.AppendLine("    public static readonly Dictionary<string, UILayer> UILayerDictionary = new Dictionary<string, UILayer>()");
         sb.AppendLine("    {");
         sb.AppendLine(string.Join(",\n", uiLayerDictEntries));
+        sb.AppendLine("    };");
+        sb.AppendLine();
+
+        // 一个界面的全部信息打包在一起。上面两份字典只能各查一项，开个面板要查两次、
+        // 而且拿不到序号 —— 这份是它们的超集，新代码直接用这个。
+        sb.AppendLine("    // ===== UI 信息（路径 + 层级 + 序号 + 厚度 + 跳转ID） ===== //");
+        sb.AppendLine("    public readonly struct UIInfo");
+        sb.AppendLine("    {");
+        sb.AppendLine("        /// <summary>预制体名，也是 xxx_Temp 逻辑类去掉后缀的部分</summary>");
+        sb.AppendLine("        public readonly string name;");
+        sb.AppendLine("        public readonly string path;");
+        sb.AppendLine("        /// <summary>层级下标，拿去索引 Game.Instance.uiRoots</summary>");
+        sb.AppendLine("        public readonly int layer;");
+        sb.AppendLine("        /// <summary>根 Canvas 的 sortingOrder</summary>");
+        sb.AppendLine("        public readonly int order;");
+        sb.AppendLine("        public readonly int thickness;");
+        sb.AppendLine("        public readonly int jumpId;");
+        sb.AppendLine();
+        sb.AppendLine("        public UIInfo(string name, string path, int layer, int order, int thickness, int jumpId)");
+        sb.AppendLine("        {");
+        sb.AppendLine("            this.name = name; this.path = path; this.layer = layer;");
+        sb.AppendLine("            this.order = order; this.thickness = thickness; this.jumpId = jumpId;");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+
+        sb.AppendLine("    /// <summary>按预制体名查。代码里知道要开哪个界面时用这个。</summary>");
+        sb.AppendLine("    public static readonly Dictionary<string, UIInfo> UIInfoDictionary = new Dictionary<string, UIInfo>()");
+        sb.AppendLine("    {");
+        sb.AppendLine(string.Join(",\n", uiInfoByNameEntries));
+        sb.AppendLine("    };");
+        sb.AppendLine();
+
+        sb.AppendLine("    /// <summary>按跳转ID 查。策划表里配的跳转、红点、引导指向走这个。</summary>");
+        sb.AppendLine("    public static readonly Dictionary<int, UIInfo> UIInfoByJumpId = new Dictionary<int, UIInfo>()");
+        sb.AppendLine("    {");
+        sb.AppendLine(string.Join(",\n", uiInfoByIdEntries));
         sb.AppendLine("    };");
         sb.AppendLine();
 
@@ -2439,7 +2505,7 @@ public class UIEditorManagerWindow : EditorWindow
                            string.Join("\n  ", _outOfRange) +
                            "\n请在 UI 管理器里把这些界面的序号改回区间内，或在 UILayerConfig 里调大对应层级的区间。");
         }
-        Debug.Log($" 生成字典: UIPathDictionary (数量: {uiPathDictEntries.Count}), UILayerDictionary (数量: {uiLayerDictEntries.Count})");
+        Debug.Log($" 生成字典: UIPathDictionary / UILayerDictionary / UIInfoDictionary / UIInfoByJumpId (各 {uiPathDictEntries.Count} 条)");
 
         EditorUtility.DisplayDialog(_outOfRange.Count > 0 ? "生成完成（有跳过项）" : "生成成功",
             $"UI路径常量生成完成！\n\n" +
