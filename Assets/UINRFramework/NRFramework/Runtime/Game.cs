@@ -21,6 +21,16 @@ namespace NRFramework
         /// </summary>
         public void Init()
         {
+            // Game 是单例、跨场景活着，切场景后再调一次 Init 很常见（启动脚本挂在场景里就会重进）。
+            // 不拦的话 uiRoots.Add 会抛 ArgumentException，而且层级 GameObject 会再铺一整套。
+            // 只报警告不抛错：重复初始化是接入失误，不该让游戏起不来。
+            if (uiRoots.Count > 0)
+            {
+                Debug.LogWarning($"[NRFramework] Game.Init() 已经执行过了（当前 {uiRoots.Count} 层），本次调用被忽略。" +
+                                 $"Game 是跨场景单例，整个进程只需初始化一次。");
+                return;
+            }
+
             var config = Resources.Load<UILayerConfig>("UILayerConfig");
             var layers = (config != null && config.layers != null && config.layers.Count > 0)
                          ? config.layers
@@ -32,6 +42,9 @@ namespace NRFramework
 
                 // ⚠ 保持原框架的两套名：UIRoot 的 rootId 带下划线("_WorldScene")、layer GameObject 名不带("WorldScene")
                 UIRoot root = UIManager.Instance.CreateRoot("_" + L.name, L.startOrder, L.endOrder);
+                // 区间配错时 CreateRoot 会报错返回 null。跳过这一层，别把 null 存进 uiRoots——
+                // 否则真正的报错会被后面一堆「uI 为空」的空引用淹掉。
+                if (root == null) { continue; }
 
                 var obj = new GameObject(L.name);
                 obj.transform.SetParent(UIManager.Instance.uiCanvas.transform);

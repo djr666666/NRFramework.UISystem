@@ -93,98 +93,123 @@ namespace NRFramework
         #endregion
 
         #region Widget操作相关接口
-        // Widget 从独立 prefab 加载的版本 —— 走资源加载，异步。成功经 onCreated(true, widget) 回传。
-        // 注意：绝大多数 widget 是"界面上已有的元素"，请用下面的 behaviour 版（同步、不加载）；这个只在动态加载独立 widget 预制体时用。
-        public void CreateWidgetAsync<T>(string widgetId, Transform parentTransform, string prefabPath, Action<bool, T> onCreated) where T : UIWidget
-        {
-            UIViewBehaviour parentViewBehaviour = parentTransform.GetComponentInParent<UIViewBehaviour>();
-            Debug.Assert(viewBehaviour.Equals(parentViewBehaviour));    //必须以当前UIView的元素作为UIWidget的父节点
+        // 三条路子，名字就是它干的事：
+        //   BindWidget      —— 界面上已经摆好的子物体，只做包装，不生成任何 GameObject。最常用。
+        //   CloneWidget     —— 复制一份模板挂到父节点下（排行榜 item 这类列表）。同步 Instantiate，不走资源加载。
+        //   LoadWidgetAsync —— 按路径加载一个独立的 widget 预制体。唯一真正走 UIRes.Loader 的一条，少用。
+        //
+        // 原来叫 CreateWidget / CreateWidgetAsync / CloneWidgetAsync，名字对不上实现：
+        // CreateWidget 一个物体都不创建，CloneWidgetAsync 的函数体和 CreateWidgetAsync 逐行相同、根本没有克隆语义。
+        // 三个名字已移除，升级后按上面的对应关系改调用处即可。
 
-            T widget = Activator.CreateInstance(typeof(T)) as T;
-            widget.CreateAsync(widgetId, this, parentTransform, prefabPath, (ok) =>
+        //创建前先查 id。同一个界面里 widgetId 必须唯一，撞号原本是从 Dictionary.Add 抛
+        //"An item with the same key has already been added"，既看不出哪个界面也看不出哪个 id。
+        //列表项记得各传各的 id，别都用默认的类名。
+        private bool CheckWidgetIdAvailable(string widgetId)
+        {
+            if (string.IsNullOrEmpty(widgetId))
             {
-                if (!ok) { onCreated?.Invoke(false, null); return; }
-                if (widgetDict == null) { widgetDict = new Dictionary<string, UIWidget>(); }
-                widgetDict.Add(widgetId, widget);
-                onCreated?.Invoke(true, widget);
-            });
+                Debug.LogError($"[NRFramework] 界面 \"{viewId}\" 创建 widget 失败：widgetId 为空。");
+                return false;
+            }
+            if (widgetDict != null && widgetDict.ContainsKey(widgetId))
+            {
+                Debug.LogError($"[NRFramework] 界面 \"{viewId}\" 下已存在 widgetId \"{widgetId}\"，本次创建被忽略。");
+                return false;
+            }
+            return true;
         }
 
-        public T CreateWidget<T>(string widgetId, Transform parentTransform, UIWidgetBehaviour widgetBehaviour) where T : UIWidget
+        private void AddWidget(string widgetId, UIWidget widget)
         {
+            if (widgetDict == null) { widgetDict = new Dictionary<string, UIWidget>(); }
+            widgetDict[widgetId] = widget;
+        }
+
+        /// <summary>绑定界面上已有的子物体，同步、不生成物体、不加载资源。</summary>
+        public T BindWidget<T>(string widgetId, Transform parentTransform, UIWidgetBehaviour widgetBehaviour) where T : UIWidget
+        {
+            if (!CheckWidgetIdAvailable(widgetId)) { return null; }
+            if (widgetBehaviour == null)
+            {
+                Debug.LogError($"[NRFramework] 界面 \"{viewId}\" 绑定 widget \"{widgetId}\" 失败：传入的 UIWidgetBehaviour 为空。");
+                return null;
+            }
+
             T widget = Activator.CreateInstance(typeof(T)) as T;
             widget.Create(widgetId, this, parentTransform, widgetBehaviour);
 
-            if (widgetDict == null) { widgetDict = new Dictionary<string, UIWidget>(); }
-            widgetDict.Add(widgetId, widget);
+            AddWidget(widgetId, widget);
             return widget;
         }
 
-        // Clone 加载版（从 prefab 路径）—— 走资源加载，异步。
-        public void CloneWidgetAsync<T>(string widgetId, Transform parentTransform, string prefabPath, Action<bool, T> onCreated) where T : UIWidget
+        /// <summary>复制一份模板挂到 parentTransform 下，同步 Instantiate，不走资源加载。</summary>
+        public T CloneWidget<T>(string widgetId, Transform parentTransform, UIWidgetBehaviour templateBehaviour) where T : UIWidget
         {
-            UIViewBehaviour parentViewBehaviour = parentTransform.GetComponentInParent<UIViewBehaviour>();
-            Debug.Assert(viewBehaviour.Equals(parentViewBehaviour));    //必须以当前UIView的元素作为UIWidget的父节点
-
-            T widget = Activator.CreateInstance(typeof(T)) as T;
-            widget.CreateAsync(widgetId, this, parentTransform, prefabPath, (ok) =>
+            if (!CheckWidgetIdAvailable(widgetId)) { return null; }
+            if (templateBehaviour == null)
             {
-                if (!ok) { onCreated?.Invoke(false, null); return; }
-                if (widgetDict == null) { widgetDict = new Dictionary<string, UIWidget>(); }
-                widgetDict.Add(widgetId, widget);
-                onCreated?.Invoke(true, widget);
-            });
-        }
+                Debug.LogError($"[NRFramework] 界面 \"{viewId}\" 克隆 widget \"{widgetId}\" 失败：传入的模板 UIWidgetBehaviour 为空。");
+                return null;
+            }
 
-        public T CloneWidget<T>(string widgetId, Transform parentTransform, UIWidgetBehaviour widgetBehaviour) where T : UIWidget
-        {
-            GameObject go = GameObject.Instantiate(widgetBehaviour.gameObject, parentTransform);
+            GameObject go = GameObject.Instantiate(templateBehaviour.gameObject, parentTransform);
             go.name = widgetId;
-            go.gameObject.SetActive(true);
-            // 2. 获取克隆体上的 UIWidgetBehaviour
-            UIWidgetBehaviour newBehaviour = go.GetComponent<UIWidgetBehaviour>();
-            Debug.Assert(newBehaviour != null, "克隆的物体上没有 UIWidgetBehaviour 组件");
+            go.SetActive(true);
 
+            UIWidgetBehaviour newBehaviour = go.GetComponent<UIWidgetBehaviour>();
+            if (newBehaviour == null)
+            {
+                // 不能只靠 Debug.Assert：它在 Release 包里会被剥离，紧接着 Create 里访问 viewBehaviour.gameObject 直接空引用。
+                Debug.LogError($"[NRFramework] 界面 \"{viewId}\" 克隆 widget \"{widgetId}\" 失败：" +
+                               $"克隆体根节点上没有 UIWidgetBehaviour 组件。");
+                GameObject.Destroy(go);
+                return null;
+            }
 
             T widget = Activator.CreateInstance(typeof(T)) as T;
             widget.Create(widgetId, this, parentTransform, newBehaviour);
 
-            if (widgetDict == null) { widgetDict = new Dictionary<string, UIWidget>(); }
-            widgetDict.Add(widgetId, widget);
+            AddWidget(widgetId, widget);
             return widget;
         }
 
-        public void CreateWidgetAsync<T>(Transform parentTransform, string prefabPath, Action<bool, T> onCreated) where T : UIWidget
+        /// <summary>按路径加载一个独立的 widget 预制体，异步。成功与否经 onCreated(ok, widget) 回传。</summary>
+        public void LoadWidgetAsync<T>(string widgetId, Transform parentTransform, string prefabPath, Action<bool, T> onCreated) where T : UIWidget
         {
-            CreateWidgetAsync<T>(typeof(T).Name, parentTransform, prefabPath, onCreated);
+            if (!CheckWidgetIdAvailable(widgetId)) { onCreated?.Invoke(false, null); return; }
+
+            UIViewBehaviour parentViewBehaviour = parentTransform.GetComponentInParent<UIViewBehaviour>();
+            Debug.Assert(viewBehaviour.Equals(parentViewBehaviour));    //必须以当前UIView的元素作为UIWidget的父节点
+
+            T widget = Activator.CreateInstance(typeof(T)) as T;
+            widget.CreateAsync(widgetId, this, parentTransform, prefabPath, (ok) =>
+            {
+                if (!ok) { onCreated?.Invoke(false, null); return; }
+                AddWidget(widgetId, widget);
+                onCreated?.Invoke(true, widget);
+            });
         }
 
-        public T CreateWidget<T>(Transform parentTransform, UIWidgetBehaviour widgetBehaviour) where T : UIWidget
+        public T BindWidget<T>(Transform parentTransform, UIWidgetBehaviour widgetBehaviour) where T : UIWidget
         {
-            return CreateWidget<T>(typeof(T).Name, parentTransform, widgetBehaviour);
+            return BindWidget<T>(typeof(T).Name, parentTransform, widgetBehaviour);
         }
 
-        public T CreateWidget<T>(string widgetId, UIWidgetBehaviour widgetBehaviour) where T : UIWidget
+        public T BindWidget<T>(string widgetId, UIWidgetBehaviour widgetBehaviour) where T : UIWidget
         {
-            return CreateWidget<T>(widgetId, widgetBehaviour.transform.parent, widgetBehaviour);
+            return BindWidget<T>(widgetId, widgetBehaviour.transform.parent, widgetBehaviour);
         }
 
-        public T CreateWidget<T>(UIWidgetBehaviour widgetBehaviour) where T : UIWidget
+        public T BindWidget<T>(UIWidgetBehaviour widgetBehaviour) where T : UIWidget
         {
-            return CreateWidget<T>(typeof(T).Name, widgetBehaviour.transform.parent, widgetBehaviour);
+            return BindWidget<T>(typeof(T).Name, widgetBehaviour.transform.parent, widgetBehaviour);
         }
-
-        public void CloneWidgetAsync<T>(Transform parentTransform, string prefabPath, Action<bool, T> onCreated) where T : UIWidget
-        {
-            CloneWidgetAsync<T>(typeof(T).Name, parentTransform, prefabPath, onCreated);
-        }
-
 
         public T CloneWidget<T>(Transform parentTransform, UIWidgetBehaviour templateBehaviour) where T : UIWidget
         {
             return CloneWidget<T>(typeof(T).Name, parentTransform, templateBehaviour);
         }
-
 
         public T CloneWidget<T>(string widgetId, UIWidgetBehaviour templateBehaviour) where T : UIWidget
         {
@@ -195,13 +220,25 @@ namespace NRFramework
         {
             return CloneWidget<T>(typeof(T).Name, templateBehaviour.transform.parent, templateBehaviour);
         }
+
+        public void LoadWidgetAsync<T>(Transform parentTransform, string prefabPath, Action<bool, T> onCreated) where T : UIWidget
+        {
+            LoadWidgetAsync<T>(typeof(T).Name, parentTransform, prefabPath, onCreated);
+        }
+
         public void DestroyWidget(string widgetId)
         {
-            Debug.Assert(widgetDict != null); //widgetDict未创建
-            Debug.Assert(widgetDict.ContainsKey(widgetId)); //widget不存在
+            // 原来这里是两句 Debug.Assert。Assert 在 Release 包里被整个剥掉，紧接着 widgetDict[widgetId]
+            // 就抛 KeyNotFoundException（widgetDict 为 null 时则是 NullReferenceException）——编辑器下只看到一行断言，真机上直接崩。
+            // 改成取不到就警告返回，和 GetPanel / SetPanelVisible 的处理保持一致。
+            UIWidget widget;
+            if (widgetDict == null || !widgetDict.TryGetValue(widgetId, out widget))
+            {
+                Debug.LogWarning($"[NRFramework] 界面 \"{viewId}\" 下不存在 widgetId \"{widgetId}\"，销毁被忽略。");
+                return;
+            }
 
             //解除引用
-            UIWidget widget = widgetDict[widgetId];
             widgetDict.Remove(widgetId);
             //开始销毁
             widget.Destroy();
@@ -230,12 +267,21 @@ namespace NRFramework
 
         public UIWidget GetWidget(string widgetId)
         {
-            return widgetDict[widgetId];
+            // 原来是 widgetDict[widgetId] 直取：没有这个 widget 就抛 KeyNotFoundException，
+            // 一个 widget 都还没建时 widgetDict 还是 null，直接空引用。改成取不到返回 null，
+            // 只想判断存在与否请用 ExistWidget。
+            UIWidget widget;
+            if (widgetDict == null || !widgetDict.TryGetValue(widgetId, out widget))
+            {
+                Debug.LogWarning($"[NRFramework] 界面 \"{viewId}\" 下不存在 widgetId \"{widgetId}\"，返回 null。");
+                return null;
+            }
+            return widget;
         }
 
         public T GetWidget<T>(string widgetId) where T : UIWidget
         {
-            return widgetDict[widgetId] as T;
+            return GetWidget(widgetId) as T;
         }
 
         public T GetWidget<T>() where T : UIWidget

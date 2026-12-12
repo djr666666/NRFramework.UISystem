@@ -15,7 +15,7 @@
 > 底层基于 [NRFramework.UI](https://github.com/NRatel/NRFramework.UI)。**用过原版的开发者看这一节，就知道这个扩展版多了什么** —— 在其上**改了底层源码 + 加了新功能**：
 
 **▸ 改底层源码**
-- **UI 加载完全改为异步**：`IUIResLoader.LoadPrefabAsync` + 回调式 `CreatePanelAsync` / `CreateWidgetAsync`（`Action<bool success, T panel>`，成功才拿到实例），优化卡顿、天然对接 YooAsset / Addressables。编辑器默认加载器同步 + 立即回调，开发期无感。
+- **UI 加载完全改为异步**：`IUIResLoader.LoadPrefabAsync` + 回调式 `CreatePanelAsync`（`Action<bool success, T panel>`，成功才拿到实例），优化卡顿、天然对接 YooAsset / Addressables。编辑器默认加载器同步 + 立即回调，开发期无感。（Widget 不走这条，它是界面里的子物体，见「Widget 用法」）
 - **大型项目层级设计可配**：层级从写死改成 `UILayerConfig`(ScriptableObject)，默认 12 层开箱即用，也可按需增 / 减 / 改层 + UI 管理器「🔄 刷新层级」。
 
 **▸ 新增功能**
@@ -55,7 +55,7 @@ https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework
 ```json
 "com.nrframework.uisystem": "https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework"
 ```
-指定版本用 tag：`…NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.3.0`
+指定版本用 tag：`…NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.4.0`
 
 > **前提**：本机装了 **Git**（UPM 拉 git 包依赖系统 git，没装会报 `Cannot find git`）。资源加载默认走编辑器 AssetDatabase 即可跑，**YooAsset 是可选项**，上线 / 打包前再按需接（见「换资源加载器」）。
 >
@@ -954,44 +954,43 @@ Game.Instance.uiRoots[UIPathConstants.Pnl_Main_UIlayer].uI
 
 
 
-## 🧱 Widget 用法（异步加载 vs 现成对象）
+## 🧱 Widget 用法
 
-Widget 是"界面里的可复用子模块"（如一个道具格子、一条列表项）。按**要不要加载预制体**分两类：
+Widget 是"界面里的可复用子模块"（如一个道具格子、一条列表项）。**Widget 基本都是界面预制体里已经摆好的子物体，走同步，不碰资源加载**。三个接口，名字就是它干的事：
 
-### 一、传路径 → 异步加载（回调式）
-需要从磁盘 / YooAsset 加载预制体的，走 `...Async`，实例在回调里拿：
-```csharp
-// A. 加载一个 Widget 预制体挂到某父节点下
-CreateWidgetAsync<Wdg_Popup_Temp>(parentTransform, "Assets/.../Wdg_Popup.prefab", (ok, w) =>
-{
-    if (ok) w.Setup(/* ... */);
-});
+| 接口 | 干什么 | 同步/异步 |
+|---|---|---|
+| `BindWidget<T>(behaviour)` | 把界面里**已有**的节点包成 Widget，不生成任何物体 | 同步，直接返回 T |
+| `CloneWidget<T>(parent, templateBehaviour)` | `Instantiate` 一份模板挂到父节点下（列表项） | 同步，直接返回 T |
+| `LoadWidgetAsync<T>(parent, path, cb)` | 按路径加载一个**独立的** Widget 预制体 | 异步，回调拿 T |
 
-// B. 加载模板并克隆（列表项最常用）
-for (int i = 0; i < dataList.Count; i++)
-{
-    var data = dataList[i];
-    CloneWidgetAsync<Preb_Item_Temp>("Item_" + i, contentTrans, itemPath, (ok, item) =>
-    {
-        if (ok) item.Setup(data);
-    });
-}
-```
-
-### 二、传现成对象（UIWidgetBehaviour）→ 同步返回
-预制体里**本来就有的节点** / **已在手上的模板对象**，不涉及加载，仍是同步、直接返回：
+### 一、常用：同步
 ```csharp
 // A. 把界面里已有的一个节点包成 Widget（不复制）
-var header = CreateWidget<Wdg_Header_Temp>(m_Header_UIWidgetBehaviour);
+var header = BindWidget<Wdg_Header_Temp>(m_Header_UIWidgetBehaviour);
 
-// B. 从一个现成模板 behaviour 克隆一份
-var item = CloneWidget<Preb_Item_Temp>(contentTrans, m_Preb_Item_UIWidgetBehaviour);
+// B. 从一个现成模板克隆 N 份（排行榜 / 背包格子这类列表）
+for (int i = 0; i < dataList.Count; i++)
+{
+    // widgetId 要各不相同，否则后一个会被拒绝并报错
+    var item = CloneWidget<Preb_Item_Temp>("Item_" + i, contentTrans, m_Preb_Item_UIWidgetBehaviour);
+    item.Setup(dataList[i]);
+}
+```
+模板对象记得在预制体里设成隐藏，`CloneWidget` 会把克隆体 `SetActive(true)`。
+
+### 二、少用：从独立预制体加载
+只有当这个 Widget **不在界面预制体里**、需要单独从磁盘 / YooAsset 取时才用：
+```csharp
+LoadWidgetAsync<Wdg_Popup_Temp>(parentTransform, "Assets/.../Wdg_Popup.prefab", (ok, w) =>
+{
+    if (ok) { w.Setup(/* ... */); }
+});
 ```
 
-**一句话区别：**
-- **传 `string path` = 异步加载**（用 `CreateWidgetAsync` / `CloneWidgetAsync`，回调 `Action<bool, T>` 拿实例）。
-- **传 `UIWidgetBehaviour`（现成对象）= 同步**（用 `CreateWidget` / `CloneWidget`，直接返回 T）。
-- `CreateWidget` = **包裹现有节点**，不复制；`CloneWidget` = **Instantiate 复制一份**（同一个模板做多个，如列表）。
+> **1.4.0 改名**：`CreateWidget` → `BindWidget`，`CreateWidgetAsync` → `LoadWidgetAsync`，`CloneWidgetAsync` 删除。
+> 原因是旧名字对不上实现——`CreateWidget` 一个物体都不创建，而 `CloneWidgetAsync` 的函数体和 `CreateWidgetAsync` 逐行相同、根本没有克隆行为。
+> `CloneWidget` 保持不变。升级后按上面的对应关系改调用处即可，编译器会把所有需要改的地方报出来。
 
 ### 销毁 Widget
 ```csharp
@@ -1029,12 +1028,13 @@ Create → OnBindCompsAndEvents(自动绑) → OnCreating → OnCreated → OnSt
 | 旧（同步） | 新（异步回调） |
 |---|---|
 | `var p = root.CreatePanel<T>(path); p.Init();` | `root.CreatePanelAsync<T>(path, (ok, p) => { if (ok) p.Init(); });` |
-| 加载 Widget：`CreateWidget<T>(parent, path)` | `CreateWidgetAsync<T>(parent, path, (ok, w) => {})` |
-| 克隆加载：`CloneWidget<T>(id, parent, path)` | `CloneWidgetAsync<T>(id, parent, path, (ok, item) => {})` |
+| 加载 Widget：`CreateWidget<T>(parent, path)` | `LoadWidgetAsync<T>(parent, path, (ok, w) => {})` |
 | loader：`GameObject LoadPrefab(string path)` | `void LoadPrefabAsync(string path, Action<GameObject> onLoaded)` |
 | 层级写死在 `Game.cs` | 改一份 `UILayerConfig`(SO)，`Init` 自动读 |
 
-**不用改**：`CreateWidget(behaviour)` / `CloneWidget(templateBehaviour)`（传现成对象、不加载）仍是同步；`ClosePanel` / `DestroyPanel` / `SetPanelVisible` / `GetPanel` 等也不变。
+1.4.0 起 Widget 接口再改一次名（见上面「Widget 用法」）：`CreateWidget(behaviour)` → `BindWidget(behaviour)`，`CloneWidgetAsync` 删除。
+
+**不用改**：`CloneWidget(templateBehaviour)`（同步克隆模板）；`ClosePanel` / `DestroyPanel` / `SetPanelVisible` / `GetPanel` 等也不变。
 
 > 命名空间已统一到 `NRFramework`（`Game` / `UIRes` / `IUIResLoader` 一个 using 全含），旧代码若从 `NRFramework.UI` 引用 `Game` 报 CS0234，改成 `using NRFramework;` 即可。
 
@@ -1056,12 +1056,11 @@ Create → OnBindCompsAndEvents(自动绑) → OnCreating → OnCreated → OnSt
 **UIView（Panel/Widget 基类，管组件）**
 | API | 说明 |
 |---|---|
-| `CreateWidgetAsync<T>(parent, path, cb)` | **异步**加载并包裹 Widget |
-| `CloneWidgetAsync<T>(parent, path, cb)` | **异步**加载模板并克隆 |
-| `CreateWidget<T>(behaviour)` | **同步**包裹现成节点 |
-| `CloneWidget<T>(parent, templateBehaviour)` | **同步**克隆现成模板 |
-| `DestroyWidget(id)` / `DestroyAllWidgets()` | 销毁 |
-| `GetWidget<T>()` / `ExistWidget(id)` | 取/判断 |
+| `BindWidget<T>(behaviour)` | **同步**包裹界面里已有的节点 |
+| `CloneWidget<T>(id, parent, templateBehaviour)` | **同步**克隆一份模板 |
+| `LoadWidgetAsync<T>(parent, path, cb)` | **异步**加载独立的 Widget 预制体 |
+| `DestroyWidget(id)` / `DestroyAllWidgets()` | 销毁（id 不存在只警告，不抛异常） |
+| `GetWidget<T>()` / `ExistWidget(id)` | 取/判断（取不到返回 null） |
 
 ---
 

@@ -2,6 +2,28 @@
 
 本文件记录每个版本的变化。版本号规则遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.0] - 2026-12-12
+
+### 变更（不兼容，需要改调用处）
+
+Widget 的三个接口改名，名字对不上实现是看源码时最容易被带偏的地方：
+
+| 旧 | 新 | 为什么 |
+|---|---|---|
+| `CreateWidget<T>(behaviour)` | `BindWidget<T>(behaviour)` | 它一个 GameObject 都不创建，只是把界面里已有的子物体包一层 |
+| `CreateWidgetAsync<T>(…, path, cb)` | `LoadWidgetAsync<T>(…, path, cb)` | 它干的是按路径加载预制体，是三条里唯一真正走 `UIRes.Loader` 的 |
+| `CloneWidgetAsync<T>(…, path, cb)` | **已删除** | 函数体和 `CreateWidgetAsync` 逐行相同，没有任何克隆行为，是复制粘贴留下的重复品 |
+
+`CloneWidget`（同步 Instantiate 一份模板，排行榜 item 这类列表走它）名副其实，保持不变。升级后编译器会把所有要改的调用处报出来，照上表改即可。
+
+### 修复
+
+- `GetWidget` / `DestroyWidget` 在 Release 包里会崩。原来靠 `Debug.Assert` 挡 id 不存在，而 Assert 在打包时被整个剥离，紧接着 `widgetDict[widgetId]` 抛 `KeyNotFoundException`（一个 widget 都还没建时 `widgetDict` 为 null，则是 `NullReferenceException`）。**编辑器里一切正常，真机才炸**。现在取不到就打警告、返回 null / 忽略销毁，和已经处理过的 `GetPanel` / `SetPanelVisible` 保持一致。
+- `BindWidget` / `CloneWidget` / `LoadWidgetAsync` 创建前校验 widgetId：重复或为空时报出界面名和 id 并放弃本次创建。以前撞 id 是从 `Dictionary.Add` 抛 `An item with the same key has already been added`，看不出是哪个界面、哪个 id。
+- `CloneWidget` 克隆体上缺 `UIWidgetBehaviour` 时报错并销毁克隆体返回 null（原先同样只有 `Debug.Assert`，Release 下会继续往下走并空引用）。
+- `Game.Init()` 重复调用不再抛异常。`Game` 是跨场景单例，启动脚本挂在场景里就会在切场景后再进一次，原先 `uiRoots.Add` 直接抛 `ArgumentException`，还会把层级 GameObject 再铺一整套。现在打警告并忽略。
+- `UIManager.CreateRoot` 的三句 `Debug.Assert` 换成实际判断：rootId 重复时返回已有的 root（而不是新建一个顶掉旧的，否则挂在旧 root 上的面板会凭空失联），层级区间非法时报错返回 null。`Game.Init` 跳过返回 null 的层，避免真正的报错被一堆空引用淹掉。
+
 ## [1.3.0] - 2026-12-12
 
 ### 新增

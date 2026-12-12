@@ -84,9 +84,21 @@ namespace NRFramework
 
         public UIRoot CreateRoot(string rootId, int startOrder, int endOrder)
         {
-            Debug.Assert(!rootDict.ContainsKey(rootId));    //uiRoot已存在
-            Debug.Assert(startOrder >= 0);                  //必须使startOrder >= 0
-            Debug.Assert(endOrder >= startOrder);           //必须使endOrder >= startOrder
+            // 这三条原本是 Debug.Assert，Release 包里会被剥离，接着 rootDict.Add 抛 ArgumentException。
+            // 重复 rootId 直接把已有的还回去，比新建一个顶掉旧的安全（旧 root 上挂着的面板不会凭空失联）。
+            UIRoot existed;
+            if (rootDict.TryGetValue(rootId, out existed))
+            {
+                Debug.LogWarning($"[NRFramework] UIRoot \"{rootId}\" 已存在，返回已有的那个。" +
+                                 $"（层级配置里 rootId 重名，或 Game.Init() 被调了两次）");
+                return existed;
+            }
+            if (startOrder < 0 || endOrder < startOrder)
+            {
+                Debug.LogError($"[NRFramework] UIRoot \"{rootId}\" 的层级区间非法：startOrder={startOrder}, endOrder={endOrder}。" +
+                               $"要求 startOrder >= 0 且 endOrder >= startOrder，请检查 UILayerConfig。");
+                return null;
+            }
 
             UIRoot uiRoot = new UIRoot() { rootId = rootId, startOrder = startOrder, endOrder = endOrder };
             rootDict.Add(rootId, uiRoot);
