@@ -3,6 +3,7 @@ using NRFramework;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;   // xlsx 本质是个 zip，用它手写，省得为导出引一个表格库
 using System.Linq;
 using System.Text;
 using UnityEditor;
@@ -29,6 +30,10 @@ public class UIEditorManagerWindow : EditorWindow
         public int order;        // 根 Canvas 的 sortingOrder。本面板占住闭区间 [order, order + thickness]
         public int thickness;    // 镜像预制体上 UIPanelBehaviour.thickness 的值；两边不一致时以预制体为准
         public int jumpId;       // 跳转ID，从 10000 起只增不减。与 order 无关，拖动/改层级/改厚度都不动它
+
+        // 备注：这个界面是干什么的，人话写。Ui_TEST_1 这种名字过两个月自己都想不起来，
+        // 策划拿到导出表也只能看懂这一列。跟着 UIConfig.json 走，不进预制体、不进包体。
+        public string desc = "";
 
         // —— 静态体检(扫描时分析预制体，仅供参考；精确 DrawCall 需运行时测) ——
         public int graphicCount;   // 图形总数(Image/Text/RawImage/TMP)
@@ -94,8 +99,10 @@ public class UIEditorManagerWindow : EditorWindow
         public List<UILayerAutoState> layerAutoStates = new List<UILayerAutoState>();
         public int nextJumpId = kFirstJumpId;
 
-        // 导出策划表页的三项配置，跟着主配置一起存，下次打开照读
+        // 【已废弃】导出路径和格式改存 EditorPrefs（见 ExportPrefKey）：绝对路径因机器而异，
+        // 写进这个跟着仓库走的 json 只会制造冲突。字段留着让旧 json 能正常反序列化。
         public string csvExportPath = "";
+        public int exportFormat;
         public int csvReservedRows = kDefaultCsvReservedRows;
         public int csvReservedCols = kDefaultCsvReservedCols;
 
@@ -134,8 +141,8 @@ public class UIEditorManagerWindow : EditorWindow
     // —— 左侧页签 ——
     private const int kPageUI = 0;
     private const int kPageExport = 1;
-    private const float kTabBarWidth = 100f;
-    private const float kTabButtonHeight = 40f;
+    private const float kTabBarWidth = 124f;
+    private const float kTabButtonHeight = 50f;
     private int page = kPageUI;   // 不持久化：下次打开窗口仍停在 UI 页
 
     // 第一行「界面名」那一列相对行左边的偏移。第二行的跳转ID 靠它对齐，
@@ -148,8 +155,37 @@ public class UIEditorManagerWindow : EditorWindow
     private UIItem _dragHoverItem;    // 当前悬停的目标行（只用于画插入提示线）
     private bool _dragHoverValid;     // 目标是否同层
 
-    // —— 导出策划表页的配置 ——
-    private string csvExportPath = "";
+    // —— 导出策划表页 ——
+    private string csvExportPath = "";        // 上次导出到哪，下次打开保存面板从这儿起步
+    private Vector2 _exportScroll;
+    private string _exportSearch = "";
+
+    /// <summary>导出格式。顺序别动：下标直接存进 UIConfig.json。</summary>
+    public enum ExportFormat { Csv = 0, Txt = 1, Json = 2, Excel = 3 }
+    private ExportFormat exportFormat = ExportFormat.Csv;
+
+    private static readonly string[] kExportFormatNames =
+    {
+        "CSV（Excel / WPS 直接打开）",
+        "TXT（制表符分隔）",
+        "JSON（给程序读）",
+        "Excel（.xlsx）",
+    };
+
+    static string ExtOf(ExportFormat f)
+    {
+        switch (f)
+        {
+            case ExportFormat.Txt:   return "txt";
+            case ExportFormat.Json:  return "json";
+            case ExportFormat.Excel: return "xlsx";
+            default:                 return "csv";
+        }
+    }
+
+    // 【已废弃】原本打算按鲁班格式预留表头行列。后来确定这张表只是「ID ↔ 界面名」的对照，
+    // 策划拿去填在自己的表里，什么格式由他们定，这边不需要迁就任何一种表格框架。
+    // 字段留着只为旧 json 能正常反序列化。
     private int csvReservedRows = kDefaultCsvReservedRows;
     private int csvReservedCols = kDefaultCsvReservedCols;
 
@@ -179,8 +215,11 @@ public class UIEditorManagerWindow : EditorWindow
     {
         alignment = TextAnchor.MiddleLeft,
         fontSize = 14,
-        normal = { textColor = new Color(1f, 1f, 1f, 0.75f) },
+        normal = { textColor = kJumpIdColor },
     };
+
+    //跳转ID 的专用色。白色时和旁边的路径、统计数字混在一起，调成黄色一眼能挑出来
+    private static readonly Color kJumpIdColor = new Color(1f, 0.82f, 0.3f);
 
     private GUIStyle _rowNameStyle;
     private GUIStyle RowNameStyle => _rowNameStyle ??=
@@ -280,9 +319,95 @@ public class UIEditorManagerWindow : EditorWindow
     private GUIStyle _pageTabStyle;
     private GUIStyle PageTabStyle => _pageTabStyle ??= new GUIStyle(GUI.skin.button)
     {
-        fontSize = 13,
+        fontSize = 15,
         fontStyle = FontStyle.Bold,
         alignment = TextAnchor.MiddleCenter,
+    };
+
+    // —— 跳转ID 表页专用样式 ——
+    // 这页是拿来「看」的（对着念ID、截图发群里），字比 UI 页大一圈，不跟 UI 页共用样式。
+    private GUIStyle _exportTipStyle, _exportHeadStyle, _exportIdStyle, _exportNameStyle, _exportSubStyle, _exportBtnStyle;
+
+    // 不开 richText：说明文字里有 Ui_Xxx_Temp 这类带尖括号的泛型写法，
+    // 会被富文本解析器当成未知标签，不同 Unity 版本有的原样显示、有的直接吞掉
+    private GUIStyle ExportTipStyle => _exportTipStyle ??= new GUIStyle(EditorStyles.helpBox)
+    {
+        fontSize = 14,
+        wordWrap = true,
+        padding = new RectOffset(14, 14, 12, 12),
+    };
+
+    private GUIStyle ExportHeadStyle => _exportHeadStyle ??= new GUIStyle(EditorStyles.label)
+    {
+        fontSize = 14,
+        fontStyle = FontStyle.Bold,
+        alignment = TextAnchor.MiddleLeft,
+        normal = { textColor = new Color(1f, 1f, 1f, 0.7f) },
+    };
+
+    private GUIStyle ExportIdStyle => _exportIdStyle ??= new GUIStyle(EditorStyles.label)
+    {
+        fontSize = 18,
+        fontStyle = FontStyle.Bold,
+        alignment = TextAnchor.MiddleLeft,
+        normal = { textColor = kJumpIdColor },
+        focused = { textColor = kJumpIdColor },   // 划选时也保持黄色，不然选中瞬间变白
+    };
+
+    private GUIStyle ExportNameStyle => _exportNameStyle ??= new GUIStyle(EditorStyles.label)
+    {
+        fontSize = 16,
+        alignment = TextAnchor.MiddleLeft,
+    };
+
+    private GUIStyle ExportSubStyle => _exportSubStyle ??= new GUIStyle(EditorStyles.label)
+    {
+        fontSize = 14,
+        alignment = TextAnchor.MiddleLeft,
+        normal = { textColor = new Color(1f, 1f, 1f, 0.6f) },
+    };
+
+    private GUIStyle ExportBtnStyle => _exportBtnStyle ??= new GUIStyle(GUI.skin.button)
+    {
+        fontSize = 14,
+        alignment = TextAnchor.MiddleCenter,
+    };
+
+    // 输入框必须从 EditorStyles.textField 派生。之前图省事传了个 label 样式进去，
+    // 结果边框和底色全没了，看上去就是一行悬空的字，没人知道那儿能输入。
+    private GUIStyle _exportFieldStyle;
+    private GUIStyle ExportFieldStyle => _exportFieldStyle ??= new GUIStyle(EditorStyles.textField)
+    {
+        fontSize = 14,
+        fixedHeight = 0,   // 清掉烘进样式里的高度，否则 GUILayout.Height 不起作用
+        alignment = TextAnchor.MiddleLeft,
+        padding = new RectOffset(6, 6, 0, 0),
+    };
+
+    // 下拉框。EditorStyles.popup 把高度烘在样式里，不清零 GUILayout.Height 会被忽略
+    private GUIStyle _exportPopupStyle;
+    private GUIStyle ExportPopupStyle => _exportPopupStyle ??= new GUIStyle(EditorStyles.popup)
+    {
+        fontSize = 13,
+        fixedHeight = 0,
+        alignment = TextAnchor.MiddleLeft,
+        padding = new RectOffset(8, 18, 0, 0),
+    };
+
+    //空输入框里的灰字提示
+    private GUIStyle _exportHintStyle;
+    private GUIStyle ExportHintStyle => _exportHintStyle ??= new GUIStyle(EditorStyles.label)
+    {
+        fontSize = 13,
+        alignment = TextAnchor.MiddleLeft,
+        normal = { textColor = new Color(1f, 1f, 1f, 0.3f) },
+    };
+
+    private GUIStyle _exportTitleStyle;
+    private GUIStyle ExportTitleStyle => _exportTitleStyle ??= new GUIStyle(EditorStyles.boldLabel)
+    {
+        fontSize = 16,
+        alignment = TextAnchor.MiddleLeft,
     };
 
     // 拖动把手。原来是个淡到几乎看不见的 ≡，没人知道它能拖。
@@ -353,6 +478,8 @@ public class UIEditorManagerWindow : EditorWindow
 
         // 加载路径配置
         LoadPathConfig();
+
+        LoadExportPrefs();
 
         // 如果已有数据，加载UI配置，否则扫描
         if (File.Exists(UI_CONFIG_FILE))
@@ -524,7 +651,7 @@ public class UIEditorManagerWindow : EditorWindow
 
         DrawPageTabButton(kPageUI, "UI", "扫描、层级、序号、厚度，以及生成路径常量");
         GUILayout.Space(6);
-        DrawPageTabButton(kPageExport, "导出策划表", "把界面列表导出成 CSV 给策划，支持预留表头行列");
+        DrawPageTabButton(kPageExport, "跳转ID 表", "跳转ID ↔ 界面名 的对照表，可导出给策划填跳转");
 
         GUILayout.FlexibleSpace();
         EditorGUILayout.EndVertical();
@@ -1074,6 +1201,9 @@ public class UIEditorManagerWindow : EditorWindow
 
         GUI.contentColor = oc0;
 
+        GUILayout.Space(10);
+        DrawNoteField(item, lineH);
+
         // 右边的体检数据和操作按钮整体靠右，中间留白，和第二行的路径各占一条视线
         GUILayout.FlexibleSpace();
 
@@ -1168,9 +1298,14 @@ public class UIEditorManagerWindow : EditorWindow
         // —— 第二行：只读信息。跳转ID 是策划表的主键，界面怎么挪都不变；路径可划选复制 ——
         EditorGUILayout.BeginHorizontal();
         GUILayout.Space(_nameColumnIndent);   // 和第一行的界面名左对齐（宽度实测得来，见上面）
+        //黄色走 contentColor 而不是只靠样式：样式里的 normal.textColor 在某些皮肤/状态下会被
+        //控件自己的默认色盖掉，contentColor 是乘在最终绘制上的，一定生效
+        Color ic = GUI.contentColor;
+        GUI.contentColor = kJumpIdColor;
         GUILayout.Label(new GUIContent($"ID: {item.jumpId}",
                 "跳转ID，导出给策划的表里当主键。\n从 10000 起只增不减：拖动、改序号、改厚度、换层级都不会动它，\n删掉界面这个号也不回收，避免下一个新界面拿到同一个号"),
             RowIdStyle, GUILayout.Width(140), GUILayout.Height(kSubRowHeight));
+        GUI.contentColor = ic;
         //ID 这一格占满第一行界面名那一列的宽度，后面的路径就正好起在「层级:」下面，两行对得上
 
         Color pc = GUI.contentColor;
@@ -2193,7 +2328,10 @@ public class UIEditorManagerWindow : EditorWindow
             scanPaths = customScanPaths,
             layerAutoStates = autoStates,
             nextJumpId = nextJumpId,
-            csvExportPath = csvExportPath,
+            //导出路径/格式是每台机器自己的事，存 EditorPrefs，这里一律写空，
+            //免得谁的桌面路径被提交上去，别人拉下来又改回自己的，白白冲突
+            csvExportPath = "",
+            exportFormat = 0,
             csvReservedRows = csvReservedRows,
             csvReservedCols = csvReservedCols,
             exportTime = System.DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
@@ -2207,7 +2345,9 @@ public class UIEditorManagerWindow : EditorWindow
         if (!Directory.Exists(resourcesPath))
             Directory.CreateDirectory(resourcesPath);
 
-        File.WriteAllText(UI_CONFIG_FILE, json);
+        //显式 UTF-8 不带 BOM：备注是中文，靠默认编码不踏实；
+        //不写 BOM 是因为 JSON 规范不允许，带了会让别的语言的 json 解析器报错
+        File.WriteAllText(UI_CONFIG_FILE, json, new UTF8Encoding(false));
         AssetDatabase.Refresh();
 
         ClearDirty();   // 已保存，清掉标题的 *
@@ -2238,7 +2378,7 @@ public class UIEditorManagerWindow : EditorWindow
             // 但人为把它改小于起始号也不该接受，统一夹一下。
             nextJumpId = Mathf.Max(kFirstJumpId, config.nextJumpId);
 
-            csvExportPath = config.csvExportPath ?? "";
+            //config 里的 csvExportPath / exportFormat 是废弃字段，不读：它们改存 EditorPrefs 了
             csvReservedRows = Mathf.Max(0, config.csvReservedRows);
             csvReservedCols = Mathf.Max(0, config.csvReservedCols);
 
@@ -2394,6 +2534,8 @@ public class UIEditorManagerWindow : EditorWindow
 
                 sb.AppendLine($"    /// <summary>");
                 sb.AppendLine($"    /// {item.prefabName}");
+                //备注不进生成的常量文件：它是给人看的说明，随时会改，
+                //写进来等于每次改句话都要重新生成一遍、还让整个文件产生 diff
                 sb.AppendLine($"    /// 路径: {item.prefabPath}");
                 sb.AppendLine($"    /// 层级: {layerName}");
                 sb.AppendLine($"    /// 层级值: {item.uiLayer}");
@@ -2518,15 +2660,675 @@ public class UIEditorManagerWindow : EditorWindow
             "确定");
     }
 
-    // ========== 导出策划表页 ==========
+    // ========== 备注 ==========
+    //
+    // 直接把备注画在行里，而不是只给个按钮：别人扫一眼列表就知道每个界面是干什么的，
+    // 得点开才看得到的信息，基本等于没有。点一下进小窗编辑，点窗口外面就关。
+
+    private const float kNoteWidth = 190f;
+
+    private GUIStyle _noteStyle, _noteEmptyStyle;
+
+    private GUIStyle NoteStyle => _noteStyle ??= new GUIStyle(EditorStyles.label)
+    {
+        fontSize = 13,
+        alignment = TextAnchor.MiddleLeft,
+        padding = new RectOffset(6, 6, 0, 0),
+    };
+
+    private GUIStyle NoteEmptyStyle => _noteEmptyStyle ??= new GUIStyle(NoteStyle)
+    {
+        fontStyle = FontStyle.Italic,
+    };
+
+    void DrawNoteField(UIItem item, float lineH)
+    {
+        bool has = !string.IsNullOrEmpty(item.desc);
+        //空状态写「点击备注」而不是「备注」：后者看着像个列标题，没人知道它能点
+        string shown = has ? item.desc.Replace("\n", " ") : "＋ 点击备注";
+
+        Color c0 = GUI.contentColor;
+        GUI.contentColor = has ? new Color(0.72f, 0.86f, 0.62f) : new Color(1f, 1f, 1f, 0.28f);
+
+        //按钮用 label 样式：要的是「一段可以点的文字」，不是一颗按钮
+        if (GUILayout.Button(new GUIContent(shown,
+                has ? item.desc + "\n\n（点击编辑）" : "给这个界面写句人话：它是什么功能。\n" +
+                      "自己过两个月回来看、策划对着导出表找界面，都靠这一列"),
+                has ? NoteStyle : NoteEmptyStyle, GUILayout.Width(kNoteWidth), GUILayout.Height(lineH)))
+        {
+            NoteWindow.Open(this, item);
+        }
+
+        GUI.contentColor = c0;
+
+        //有备注时左边加一道竖线，和旁边的数字列分开
+        if (has && Event.current.type == EventType.Repaint)
+        {
+            Rect r = GUILayoutUtility.GetLastRect();
+            EditorGUI.DrawRect(new Rect(r.x, r.y + 3, 2, r.height - 6), new Color(0.45f, 0.7f, 0.4f, 0.8f));
+        }
+    }
+
+    /// <summary>
+    /// 备注编辑小窗。固定开在管理器窗口正中间，不跟着点击位置跑 ——
+    /// 贴着行弹的话，靠近窗口底部的行会把小窗挤出屏幕，还得反过来算要不要往上翻。
+    /// 用 ShowAsDropDown 是为了「点外面自动关」，失焦即关，关的时候写回。
+    /// </summary>
+    private class NoteWindow : EditorWindow
+    {
+        private const float kWidth = 520f;
+        private const float kHeight = 280f;
+
+        private UIEditorManagerWindow _owner;
+        private UIItem _item;
+        private string _text = "";
+        private Vector2 _scroll;
+        private bool _focused;
+
+        private static GUIStyle _area, _title, _hint, _btn;
+
+        private static GUIStyle Area => _area ??= new GUIStyle(EditorStyles.textArea)
+        {
+            wordWrap = true,       // 长句子折行，不然一行横着拉出去看不见
+            fontSize = 16,
+            padding = new RectOffset(8, 8, 8, 8),
+        };
+
+        private static GUIStyle Title => _title ??= new GUIStyle(EditorStyles.boldLabel) { fontSize = 16 };
+
+        private static GUIStyle Hint => _hint ??= new GUIStyle(EditorStyles.label)
+        {
+            fontSize = 12,
+            wordWrap = true,
+            normal = { textColor = new Color(1f, 1f, 1f, 0.55f) },
+        };
+
+        private static GUIStyle Btn => _btn ??= new GUIStyle(GUI.skin.button) { fontSize = 14 };
+
+        public static void Open(UIEditorManagerWindow owner, UIItem item)
+        {
+            var w = CreateInstance<NoteWindow>();
+            w._owner = owner;
+            w._item = item;
+            w._text = item.desc ?? "";
+
+            //ShowAsDropDown 是「挂在这个矩形下面」，所以给一个高度为 0、落在管理器窗口正中偏上的锚点，
+            //小窗往下展开之后正好居中。owner.position 本来就是屏幕坐标，不用再转换。
+            Rect owns = owner.position;
+            var anchor = new Rect(owns.center.x - kWidth * 0.5f, owns.center.y - kHeight * 0.5f, kWidth, 0);
+            w.ShowAsDropDown(anchor, new Vector2(kWidth, kHeight));
+        }
+
+        void OnGUI()
+        {
+            if (_item == null) { Close(); return; }
+
+            GUILayout.Space(8);
+            GUILayout.Label($"备注 · {_item.prefabName}", Title);
+            GUILayout.Label("写清楚这是什么界面，比如「天梯排行榜」。自己和策划都靠它找界面。", Hint);
+            GUILayout.Space(6);
+
+            //文本区放进滚动视图：备注写长了能往下滚，不会把保存按钮顶出窗口
+            _scroll = EditorGUILayout.BeginScrollView(_scroll, GUILayout.ExpandHeight(true));
+            GUI.SetNextControlName("NoteField");
+            //高度给 MinHeight 而不是固定值：内容变多时输入框自己长高，配合外面的滚动条
+            _text = EditorGUILayout.TextArea(_text, Area, GUILayout.ExpandHeight(true), GUILayout.MinHeight(130));
+            EditorGUILayout.EndScrollView();
+
+            //打开就把光标放进输入框，省得还得点一下
+            if (!_focused && Event.current.type == EventType.Repaint)
+            {
+                _focused = true;
+                EditorGUI.FocusTextInControl("NoteField");
+            }
+
+            GUILayout.Space(4);
+            EditorGUILayout.BeginHorizontal();
+            GUILayout.Label("点窗口外面即可关闭，内容自动保存", Hint, GUILayout.Height(26));
+            GUILayout.FlexibleSpace();
+            if (GUILayout.Button("保存", Btn, GUILayout.Width(84), GUILayout.Height(26)))
+            {
+                Close();
+            }
+            EditorGUILayout.EndHorizontal();
+            GUILayout.Space(8);
+        }
+
+        //统一在关闭时落库：点「保存」和点窗口外面走的是同一条路，不会出现「点外面就白写了」
+        void OnDestroy()
+        {
+            if (_item == null || _owner == null) { return; }
+            string trimmed = (_text ?? "").Trim();
+            if (trimmed == (_item.desc ?? "")) { return; }
+            _item.desc = trimmed;
+            _owner.MarkDirty();
+            _owner.Repaint();
+        }
+    }
+
+    // ========== 跳转ID 表 ==========
+    //
+    // 这一页不存任何东西，每帧直接读 allUIItems 画出来，所以切过来永远是最新的，
+    // 不需要「刷新」按钮。要让新加的预制体进表，去 UI 页扫描一次。
 
     void DrawExportPage()
     {
-        GUILayout.Space(10);
-        GUILayout.Label("导出策划表配置", EditorStyles.boldLabel);
-        EditorGUILayout.Space(6);
-        EditorGUILayout.HelpBox("导出功能还没实现。\n当前界面数：" + allUIItems.Count, MessageType.Info);
+        GUILayout.Space(8);
+        GUILayout.Label("跳转ID 表", ExportTitleStyle);
+        GUILayout.Space(4);
+
+        GUILayout.Label(
+            "定位一个界面有两种方式：\n" +
+            "    按脚本类名（Ui_Xxx_Temp）—— 代码里写死开哪个界面时用，有编译期检查\n" +
+            "    按跳转ID（10000）—— 界面由数据决定时用，比如红点指向、公告跳转、新手引导\n" +
+            "\n" +
+            "给策划配表一律用 ID：预制体改名时类名会跟着变，ID 不会。\n" +
+            "ID 由 UI 页自动发放、不重复，这里只读。策划填在自己的表里就行，什么格式都可以 —— 代码只认这个 int。",
+            ExportTipStyle);
+        GUILayout.Space(6);
+
+        var rows = allUIItems
+            .Where(i => i.isActive)
+            .OrderBy(i => i.jumpId)
+            .ToList();
+
+        //重复ID 会让生成的 UIInfoByJumpId 在静态构造时抛异常，这页是最该看见它的地方
+        var dupIds = new HashSet<int>(rows.GroupBy(i => i.jumpId).Where(g => g.Count() > 1).Select(g => g.Key));
+
+        DrawExportToolbar(rows, dupIds);
+
+        var shown = string.IsNullOrWhiteSpace(_exportSearch)
+            ? rows
+            : rows.Where(i => i.jumpId.ToString().Contains(_exportSearch.Trim())
+                           || i.prefabName.IndexOf(_exportSearch.Trim(), StringComparison.OrdinalIgnoreCase) >= 0
+                           //备注也能搜：知道"背包"两个字但想不起预制体叫什么，这是最常见的找法
+                           || (!string.IsNullOrEmpty(i.desc)
+                               && i.desc.IndexOf(_exportSearch.Trim(), StringComparison.OrdinalIgnoreCase) >= 0))
+                  .ToList();
+
+        DrawExportHeader();
+
+        _exportScroll = EditorGUILayout.BeginScrollView(_exportScroll);
+        if (shown.Count == 0)
+        {
+            GUILayout.Space(8);
+            GUILayout.Label(rows.Count == 0
+                ? "还没有界面。先到 UI 页点「扫描UI预制体」。"
+                : "没有匹配的界面。", ExportSubStyle);
+        }
+        for (int i = 0; i < shown.Count; i++)
+        {
+            DrawExportRow(shown[i], i, dupIds.Contains(shown[i].jumpId));
+        }
+
+        //不满 30 行也把 30 行的高度占住：空行画出隔行底色，一眼看出这是个能往下滚的表，
+        //而不是「就这么几条、下面是死空白」。超过 30 行自然往下接，不用管。
+        DrawExportFillerRows(shown.Count);
+
+        EditorGUILayout.EndScrollView();
     }
+
+    /// <summary>补齐到 kExportMinRows 行的空行。只画底色，不占交互。</summary>
+    void DrawExportFillerRows(int drawn)
+    {
+        for (int i = drawn; i < kExportMinRows; i++)
+        {
+            Rect r = EditorGUILayout.BeginHorizontal(GUILayout.Height(kExportRowHeight));
+            GUILayout.Space(1);
+            GUILayout.FlexibleSpace();
+            EditorGUILayout.EndHorizontal();
+
+            if (Event.current.type == EventType.Repaint && i % 2 == 1)
+            {
+                EditorGUI.DrawRect(r, new Color(1f, 1f, 1f, 0.02f));
+            }
+        }
+    }
+
+    // 列宽。字放大了，列也得跟着放宽，否则长一点的界面名会被截断成 "Ui_XXX_Te..."
+    private const float kExportRowHeight = 30f;
+    private const float kExportIdWidth = 120f;
+    private const float kExportNameWidth = 320f;
+    private const float kExportDescWidth = 260f;
+    private const float kExportLayerWidth = 110f;
+    private const int kExportMinRows = 30;   // 列表至少撑这么多行高
+    private const string kDefaultCsvName = "UI跳转ID表";   // 不带后缀，后缀由导出格式决定
+
+    void DrawExportToolbar(List<UIItem> rows, HashSet<int> dupIds)
+    {
+        const float h = 28f;
+        EditorGUILayout.BeginHorizontal(ToolbarRowStyle, GUILayout.Height(h + 10f));
+
+        GUILayout.Label("搜索", ExportSubStyle, GUILayout.Width(40), GUILayout.Height(h));
+        _exportSearch = EditorGUILayout.TextField(_exportSearch, ExportFieldStyle,
+            GUILayout.Width(220), GUILayout.Height(h));
+        if (string.IsNullOrEmpty(_exportSearch))
+        {
+            DrawFieldHint("输入 ID 或界面名");
+        }
+        if (!string.IsNullOrEmpty(_exportSearch) &&
+            GUILayout.Button("×", ExportBtnStyle, GUILayout.Width(28), GUILayout.Height(h)))
+        {
+            _exportSearch = "";
+            GUI.FocusControl(null);
+        }
+
+        GUILayout.Space(14);
+        GUILayout.Label($"共 {rows.Count} 个界面", ExportNameStyle, GUILayout.Height(h));
+
+        if (dupIds.Count > 0)
+        {
+            Color c0 = GUI.color;
+            GUI.color = new Color(1f, 0.45f, 0.4f);
+            GUILayout.Label($"⚠ {dupIds.Count} 个重复ID", ExportNameStyle, GUILayout.Height(h));
+            GUI.color = c0;
+        }
+
+        GUILayout.FlexibleSpace();
+        EditorGUILayout.EndHorizontal();
+
+        DrawExportActionRow(rows, h);
+    }
+
+    /// <summary>导出路径 + 两个导出按钮，单独一行。路径可以直接手填，也可以点「浏览」选。</summary>
+    void DrawExportActionRow(List<UIItem> rows, float h)
+    {
+        EditorGUILayout.BeginHorizontal(ToolbarRowStyle, GUILayout.Height(h + 10f));
+
+        GUILayout.Label("格式", ExportSubStyle, GUILayout.Width(36), GUILayout.Height(h));
+        EditorGUI.BeginChangeCheck();
+        var picked = (ExportFormat)EditorGUILayout.Popup((int)exportFormat, kExportFormatNames,
+            ExportPopupStyle, GUILayout.Width(190), GUILayout.Height(h));
+        if (EditorGUI.EndChangeCheck())
+        {
+            exportFormat = picked;
+            //换格式就把路径后缀跟着换掉，省得选了 Excel 还存成 .csv
+            if (!string.IsNullOrEmpty(csvExportPath))
+            {
+                csvExportPath = Path.ChangeExtension(csvExportPath, ExtOf(exportFormat));
+            }
+            SaveExportPrefs();
+        }
+
+        GUILayout.Space(10);
+        GUILayout.Label("导出到", ExportSubStyle, GUILayout.Width(52), GUILayout.Height(h));
+
+        EditorGUI.BeginChangeCheck();
+        string typed = EditorGUILayout.TextField(csvExportPath, ExportFieldStyle, GUILayout.Height(h));
+        if (EditorGUI.EndChangeCheck())
+        {
+            csvExportPath = typed;
+            SaveExportPrefs();   // 改完立刻记住，不用点保存配置
+        }
+        if (string.IsNullOrEmpty(csvExportPath))
+        {
+            DrawFieldHint("可直接粘贴/手填完整路径，留空则导出时弹窗选择");
+        }
+
+        if (GUILayout.Button(new GUIContent("浏览…", "不想手敲就用系统对话框选"),
+                ExportBtnStyle, GUILayout.Width(70), GUILayout.Height(h)))
+        {
+            string chosen = AskExportPath();
+            if (!string.IsNullOrEmpty(chosen)) { csvExportPath = chosen; SaveExportPrefs(); GUI.FocusControl(null); }
+        }
+
+        GUILayout.Space(12);
+        if (GUILayout.Button(new GUIContent("复制到剪贴板",
+                "按制表符分隔复制全部行，直接粘进 Excel / 飞书表格就是两列"),
+                ExportBtnStyle, GUILayout.Width(130), GUILayout.Height(h)))
+        {
+            CopyJumpIdTable(rows);
+        }
+        GUILayout.Space(8);
+        if (GUILayout.Button(new GUIContent("导出",
+                "按左边选的格式写到左边那个路径。路径空着就弹对话框让你选"),
+                ExportBtnStyle, GUILayout.Width(80), GUILayout.Height(h)))
+        {
+            ExportJumpIdTable(rows);
+        }
+        GUILayout.Space(4);
+
+        EditorGUILayout.EndHorizontal();
+    }
+
+    /// <summary>
+    /// 在刚画完的输入框里叠一行灰字提示（框是空的时候）。
+    /// 必须在 Repaint 阶段画，GetLastRect 在别的事件里拿到的是脏数据。
+    /// </summary>
+    void DrawFieldHint(string hint)
+    {
+        if (Event.current.type != EventType.Repaint) { return; }
+        Rect r = GUILayoutUtility.GetLastRect();
+        r.xMin += 8;
+        Color c0 = GUI.contentColor;
+        GUI.contentColor = new Color(1f, 1f, 1f, 0.35f);
+        GUI.Label(r, hint, ExportHintStyle);
+        GUI.contentColor = c0;
+    }
+
+    /// <summary>取路径所在目录。路径是手填的，可能半截或者根本不合法，这里兜住不让对话框抛异常。</summary>
+    static string SafeDirOf(string path)
+    {
+        if (string.IsNullOrEmpty(path)) { return ""; }
+        try
+        {
+            string dir = Path.GetDirectoryName(path);
+            return Directory.Exists(dir) ? dir : "";
+        }
+        catch { return ""; }
+    }
+
+    void DrawExportHeader()
+    {
+        Rect r = EditorGUILayout.BeginHorizontal(GUILayout.Height(26f));
+        if (Event.current.type == EventType.Repaint)
+        {
+            EditorGUI.DrawRect(r, new Color(1f, 1f, 1f, 0.06f));
+        }
+
+        GUILayout.Space(10);
+        GUILayout.Label("跳转ID", ExportHeadStyle, GUILayout.Width(kExportIdWidth));
+        GUILayout.Label("脚本类名（按类型打开界面用）", ExportHeadStyle, GUILayout.Width(kExportNameWidth));
+        GUILayout.Label("备注", ExportHeadStyle, GUILayout.Width(kExportDescWidth));
+        GUILayout.Label("所属层级", ExportHeadStyle, GUILayout.Width(kExportLayerWidth));
+        GUILayout.Label("预制体路径", ExportHeadStyle);
+        EditorGUILayout.EndHorizontal();
+    }
+
+    void DrawExportRow(UIItem item, int index, bool duplicated)
+    {
+        Rect rowRect = EditorGUILayout.BeginHorizontal(GUILayout.Height(kExportRowHeight));
+
+        //隔行底色，列多了光靠间距容易看串行
+        if (Event.current.type == EventType.Repaint && index % 2 == 1)
+        {
+            EditorGUI.DrawRect(rowRect, new Color(1f, 1f, 1f, 0.03f));
+        }
+
+        GUILayout.Space(10);
+
+        //ID / 脚本类型 / 路径三列都用 SelectableLabel：可以直接划选 Ctrl+C，
+        //不用再为了复制一个ID 去开导出或剪贴板
+        Color c0 = GUI.contentColor;
+        GUI.contentColor = duplicated ? new Color(1f, 0.45f, 0.4f) : kJumpIdColor;
+        EditorGUILayout.SelectableLabel(item.jumpId.ToString(), ExportIdStyle,
+            GUILayout.Width(kExportIdWidth), GUILayout.Height(kExportRowHeight));
+        GUI.contentColor = c0;
+
+        EditorGUILayout.SelectableLabel(item.prefabName + "_Temp", ExportNameStyle,
+            GUILayout.Width(kExportNameWidth), GUILayout.Height(kExportRowHeight));
+        //行内不加 tooltip：SelectableLabel 要靠鼠标划选，挂提示会干扰
+
+        //备注这列也可划选复制，策划要的就是这一列
+        EditorGUILayout.SelectableLabel(string.IsNullOrEmpty(item.desc) ? "—" : item.desc.Replace("\n", " "),
+            string.IsNullOrEmpty(item.desc) ? ExportSubStyle : ExportNameStyle,
+            GUILayout.Width(kExportDescWidth), GUILayout.Height(kExportRowHeight));
+
+        GUILayout.Label(GetLayerName(item.uiLayer), ExportSubStyle,
+            GUILayout.Width(kExportLayerWidth), GUILayout.Height(kExportRowHeight));
+
+        EditorGUILayout.SelectableLabel(item.prefabPath, ExportSubStyle, GUILayout.Height(kExportRowHeight));
+
+        //路径那列已经被划选占用，定位单独给个按钮
+        if (GUILayout.Button(new GUIContent("定位", "在 Project 里选中这个预制体"),
+                ExportBtnStyle, GUILayout.Width(50), GUILayout.Height(kExportRowHeight - 4)))
+        {
+            var obj = AssetDatabase.LoadAssetAtPath<GameObject>(item.prefabPath);
+            if (obj != null) { EditorGUIUtility.PingObject(obj); Selection.activeObject = obj; }
+        }
+        GUILayout.Space(6);
+
+        EditorGUILayout.EndHorizontal();
+
+        //重复ID 整行描个红框，光靠数字变色在满屏文字里不够显眼
+        if (duplicated && Event.current.type == EventType.Repaint)
+        {
+            DrawRectOutline(rowRect, new Color(1f, 0.35f, 0.3f, 0.9f));
+        }
+    }
+
+    static void DrawRectOutline(Rect r, Color c)
+    {
+        EditorGUI.DrawRect(new Rect(r.x, r.y, r.width, 1), c);
+        EditorGUI.DrawRect(new Rect(r.x, r.yMax - 1, r.width, 1), c);
+        EditorGUI.DrawRect(new Rect(r.x, r.y, 1, r.height), c);
+        EditorGUI.DrawRect(new Rect(r.xMax - 1, r.y, 1, r.height), c);
+    }
+
+    /// <summary>制表符分隔，直接粘进表格软件就会自动分列。</summary>
+    void CopyJumpIdTable(List<UIItem> rows)
+    {
+        var sb = new StringBuilder("跳转ID\t界面名\t备注\n");
+        foreach (var it in rows)
+        {
+            sb.AppendLine($"{it.jumpId}\t{Flatten(it.prefabName)}\t{Flatten(it.desc ?? "")}");
+        }
+        EditorGUIUtility.systemCopyBuffer = sb.ToString();
+        ShowNotification(new GUIContent($"✓ 已复制 {rows.Count} 行"));
+    }
+
+    //四种格式共用的表头和取值，改列只改这两处
+    private static readonly string[] kExportHeaders = { "跳转ID", "界面名", "备注", "脚本类名", "所属层级" };
+
+    string[] ExportCells(UIItem it) =>
+        new[] { it.jumpId.ToString(), it.prefabName, it.desc ?? "", it.prefabName + "_Temp", GetLayerName(it.uiLayer) };
+
+    // 导出路径和格式存 EditorPrefs，不进 UIConfig.json。两个原因：
+    //   1. 那是台绝对路径（C:\Users\某人\桌面\...），json 跟着仓库走，存进去等于把自己的桌面路径
+    //      推给所有人，每人改一次就是一次无意义的冲突；
+    //   2. EditorPrefs 是改完立刻生效，不用点「保存配置」才留得下。
+    // 键里带项目路径：同一台机器开多个工程，各记各的。
+    static string ExportPrefKey(string name) =>
+        $"NRFramework.UIManager.{name}.{Application.dataPath.GetHashCode():X}";
+
+    void LoadExportPrefs()
+    {
+        csvExportPath = EditorPrefs.GetString(ExportPrefKey("ExportPath"), "");
+        exportFormat = (ExportFormat)Mathf.Clamp(
+            EditorPrefs.GetInt(ExportPrefKey("ExportFormat"), 0), 0, kExportFormatNames.Length - 1);
+    }
+
+    void SaveExportPrefs()
+    {
+        EditorPrefs.SetString(ExportPrefKey("ExportPath"), csvExportPath ?? "");
+        EditorPrefs.SetInt(ExportPrefKey("ExportFormat"), (int)exportFormat);
+    }
+
+    string AskExportPath()
+    {
+        string cur = csvExportPath == null ? "" : csvExportPath.Trim();
+        string file = string.IsNullOrEmpty(cur) ? kDefaultCsvName : Path.GetFileNameWithoutExtension(cur);
+        return EditorUtility.SaveFilePanel("导出跳转ID 表", SafeDirOf(cur), file, ExtOf(exportFormat));
+    }
+
+    void ExportJumpIdTable(List<UIItem> rows)
+    {
+        //路径手填为主：填了就直接写，不再弹对话框打断。空着（或填了个不存在的目录）才弹
+        string path = csvExportPath == null ? "" : csvExportPath.Trim();
+        if (string.IsNullOrEmpty(path) || !Directory.Exists(SafeDirOf(path)))
+        {
+            path = AskExportPath();
+            if (string.IsNullOrEmpty(path)) { return; }
+        }
+
+        //后缀以格式为准：手填时写错后缀，或者改完格式没改路径，都在这儿纠正
+        string want = "." + ExtOf(exportFormat);
+        if (!path.EndsWith(want, StringComparison.OrdinalIgnoreCase))
+        {
+            path = Path.ChangeExtension(path, ExtOf(exportFormat));
+        }
+
+        try
+        {
+            switch (exportFormat)
+            {
+                case ExportFormat.Txt:   WriteTxt(path, rows);   break;
+                case ExportFormat.Json:  WriteJson(path, rows);  break;
+                case ExportFormat.Excel: WriteXlsx(path, rows);  break;
+                default:                 WriteCsv(path, rows);   break;
+            }
+        }
+        catch (Exception e)
+        {
+            Debug.LogError($"[UI管理器] 导出失败：{path}\n{e}");
+            EditorUtility.DisplayDialog("导出失败", $"写文件出错，详见 Console：\n{e.Message}", "确定");
+            return;
+        }
+
+        csvExportPath = path;
+        SaveExportPrefs();   //导过一次就记住，下次打开窗口直接点导出
+        AssetDatabase.Refresh();
+        Debug.Log($"[UI管理器] 已导出 {rows.Count} 条跳转ID 到 {path}");
+        ShowNotification(new GUIContent($"✓ 已导出 {rows.Count} 条"));
+        EditorUtility.RevealInFinder(path);
+    }
+
+    void WriteCsv(string path, List<UIItem> rows)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(string.Join(",", kExportHeaders));
+        foreach (var it in rows) { sb.AppendLine(string.Join(",", ExportCells(it).Select(Csv))); }
+        //带 BOM 的 UTF-8：不带的话 Excel 会按本地编码猜，中文全是乱码
+        File.WriteAllText(path, sb.ToString(), new UTF8Encoding(true));
+    }
+
+    void WriteTxt(string path, List<UIItem> rows)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(string.Join("\t", kExportHeaders));
+        //制表符分隔，字段里混进制表符/换行会把列冲乱，换成空格
+        foreach (var it in rows)
+        {
+            sb.AppendLine(string.Join("\t", ExportCells(it).Select(Flatten)));
+        }
+        File.WriteAllText(path, sb.ToString(), new UTF8Encoding(true));
+    }
+
+    void WriteJson(string path, List<UIItem> rows)
+    {
+        //手写而不是 JsonUtility：它不支持根节点是数组，包一层 wrapper 反而给读的人添麻烦
+        var sb = new StringBuilder("[\n");
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var it = rows[i];
+            sb.Append("  {")
+              .Append($"\"jumpId\": {it.jumpId}, ")
+              .Append($"\"name\": \"{Esc(it.prefabName)}\", ")
+              .Append($"\"desc\": \"{Esc(it.desc ?? "")}\", ")
+              .Append($"\"type\": \"{Esc(it.prefabName + "_Temp")}\", ")
+              .Append($"\"layer\": {it.uiLayer}, ")
+              .Append($"\"layerName\": \"{Esc(GetLayerName(it.uiLayer))}\", ")
+              .Append($"\"path\": \"{Esc(it.prefabPath)}\"")
+              .Append('}')
+              .AppendLine(i == rows.Count - 1 ? "" : ",");
+        }
+        sb.Append(']');
+        File.WriteAllText(path, sb.ToString(), new UTF8Encoding(true));
+    }
+
+    /// <summary>
+    /// 最小化的 xlsx。xlsx 就是个 zip，里面几个固定的 XML part，
+    /// 为了导张两列的表去引 EPPlus / NPOI 不值当。
+    /// 字符串走 inlineStr，省掉 sharedStrings 那个 part。
+    /// </summary>
+    void WriteXlsx(string path, List<UIItem> rows)
+    {
+        var sheet = new StringBuilder();
+        sheet.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+             .Append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")
+             .Append("<cols>")
+             .Append("<col min=\"1\" max=\"1\" width=\"12\" customWidth=\"1\"/>")
+             .Append("<col min=\"2\" max=\"2\" width=\"22\" customWidth=\"1\"/>")
+             .Append("<col min=\"3\" max=\"3\" width=\"34\" customWidth=\"1\"/>")
+             .Append("<col min=\"4\" max=\"4\" width=\"24\" customWidth=\"1\"/>")
+             .Append("<col min=\"5\" max=\"5\" width=\"14\" customWidth=\"1\"/>")
+             .Append("</cols><sheetData>");
+
+        sheet.Append("<row r=\"1\">");
+        for (int c = 0; c < kExportHeaders.Length; c++) { sheet.Append(StrCell(c, 1, kExportHeaders[c])); }
+        sheet.Append("</row>");
+
+        for (int r = 0; r < rows.Count; r++)
+        {
+            int rowNum = r + 2;
+            var cells = ExportCells(rows[r]);
+            sheet.Append($"<row r=\"{rowNum}\">");
+            //第一列是ID，写成数字，表格里才能按它排序和查找
+            sheet.Append($"<c r=\"A{rowNum}\"><v>{rows[r].jumpId}</v></c>");
+            for (int c = 1; c < cells.Length; c++) { sheet.Append(StrCell(c, rowNum, cells[c])); }
+            sheet.Append("</row>");
+        }
+        sheet.Append("</sheetData></worksheet>");
+
+        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write))
+        using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            AddEntry(zip, "[Content_Types].xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
+                "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>" +
+                "<Default Extension=\"xml\" ContentType=\"application/xml\"/>" +
+                "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>" +
+                "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>" +
+                "</Types>");
+
+            AddEntry(zip, "_rels/.rels",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>" +
+                "</Relationships>");
+
+            AddEntry(zip, "xl/workbook.xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+                "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" " +
+                "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">" +
+                "<sheets><sheet name=\"跳转ID\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>");
+
+            AddEntry(zip, "xl/_rels/workbook.xml.rels",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>" +
+                "</Relationships>");
+
+            AddEntry(zip, "xl/worksheets/sheet1.xml", sheet.ToString());
+        }
+    }
+
+    static void AddEntry(ZipArchive zip, string name, string content)
+    {
+        //写全限定名：UnityEngine 下也有个 CompressionLevel，不限定会 CS0104 二义
+        var entry = zip.CreateEntry(name, System.IO.Compression.CompressionLevel.Optimal);
+        using (var w = new StreamWriter(entry.Open(), new UTF8Encoding(false)))
+        {
+            w.Write(content);
+        }
+    }
+
+    /// <summary>inlineStr 单元格。列号 0 = A。</summary>
+    static string StrCell(int col, int row, string text)
+    {
+        string name = ((char)('A' + col)).ToString() + row;
+        return $"<c r=\"{name}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{Xml(text)}</t></is></c>";
+    }
+
+    /// <summary>CSV 字段转义：含逗号/引号/换行的要整体加引号，里面的引号写成两个。</summary>
+    static string Csv(string s)
+    {
+        if (string.IsNullOrEmpty(s)) { return ""; }
+        if (s.IndexOfAny(new[] { ',', '"', '\n', '\r' }) < 0) { return s; }
+        return "\"" + s.Replace("\"", "\"\"") + "\"";
+    }
+
+    static string Flatten(string s) =>
+        string.IsNullOrEmpty(s) ? "" : s.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+
+    static string Esc(string s) =>
+        string.IsNullOrEmpty(s) ? "" :
+        s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r").Replace("\t", "\\t");
+
+    static string Xml(string s) =>
+        string.IsNullOrEmpty(s) ? "" :
+        s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
 
     // 辅助函数：获取变量名（保持与预制体名称相同，移除文件扩展名）
     string GetVariableName(string prefabName)
