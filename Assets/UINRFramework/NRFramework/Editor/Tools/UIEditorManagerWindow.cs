@@ -445,10 +445,13 @@ public class UIEditorManagerWindow : EditorWindow
     // 所有层级下标(0..Count-1)：从 UILayerConfig 动态取，支持开发者增/减层
     private IEnumerable<int> allLayers => Enumerable.Range(0, UILayers.Count);
 
-    // 配置文件路径
-    private const string PATH_CONFIG_FILE = "Assets/Resources/path_config.json";
-    private const string UI_CONFIG_FILE = "Assets/Resources/UIConfig.json";
-    private const string UI_PATH_CONSTANTS_FILE = "Assets/Resources/UIPath.cs"; // 常量文件路径
+    // 配置文件路径 —— 跟着 EditorSetting.asset 所在目录走（默认 Assets/NRFramework/），
+    // 不再写死在 Assets/Resources 下。这三份都是 File.ReadAllText 直读的编辑器数据，不经 Resources.Load，
+    // 放在 Resources 里只会被白白打进包体，UIPath.cs 还是个脚本。
+    // （只有 UILayerConfig 要被运行时 Resources.Load 读，它在 EditorSetting.ResourcesDir 下，见 NRFrameworkPaths。）
+    private static string PATH_CONFIG_FILE => EditorSetting.RootDir + "/path_config.json";
+    private static string UI_CONFIG_FILE => EditorSetting.RootDir + "/UIConfig.json";
+    private static string UI_PATH_CONSTANTS_FILE => EditorSetting.RootDir + "/UIPath.cs"; // 常量文件路径
 
     // 当前配置格式版本。读到比这个小的文件就迁移一次，迁移完按新版本存回去。
     //   0 → 1：只有废弃字段 sortOrder、没有 order 的老配置
@@ -460,7 +463,7 @@ public class UIEditorManagerWindow : EditorWindow
     private const int kDefaultCsvReservedRows = 3;  // 前 3 行留给表头(鲁班的 ##var/##type/##comment)
     private const int kDefaultCsvReservedCols = 1;  // 第 1 列留给鲁班标记
 
-    [MenuItem("Tools/UI管理器")]
+    [MenuItem("NRFramework/打开 UI 编辑器", false, 20)]
     public static void ShowWindow()
     {
         var window = GetWindow<UIEditorManagerWindow>("UI管理器");
@@ -470,6 +473,11 @@ public class UIEditorManagerWindow : EditorWindow
 
     void OnEnable()
     {
+        // 老工程的 UIConfig.json / path_config.json / UIPath.cs / UILayerConfig 还在 Assets/Resources 下，
+        // 先搬到 EditorSetting 同目录再读。不搬的话下面 File.Exists(UI_CONFIG_FILE) 查的是新路径、必然落空，
+        // 会当成"没有配置"直接重扫一遍，层级、备注、跳转ID 全丢。
+        NRFrameworkPaths.MigrateLegacyAssets();
+
         // 打开窗口时读一次最新层级配置(之后走缓存；改了 SO 需点"刷新层级"才更新，不自动跟)
         UILayers.Reload();
 
@@ -1681,7 +1689,7 @@ public class UIEditorManagerWindow : EditorWindow
         EditorUtility.DisplayDialog("扫描完成",
             $"共找到 {allUIItems.Count} 个 UI 预制体\n" +
             $"其中新发现 {newCount} 个\n\n" +
-            $"配置已自动保存到 Resources/UIConfig.json",
+            $"配置已自动保存到 {UI_CONFIG_FILE}",
             "确定");
     }
 

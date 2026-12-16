@@ -28,10 +28,10 @@ namespace NRFramework
 
        protected void DrawExpoertButton()
    {
-       // 导出记录（纯文本凭据）：改名后与预制体名对不上，开发者据此点下方 UpdateName 刷新脚本名
-       var _vb = (UIViewBehaviour)target;
-       EditorGUILayout.LabelField("Base 记录", string.IsNullOrEmpty(_vb.exportedBaseName) ? "未导出" : _vb.exportedBaseName);
-       EditorGUILayout.LabelField("Temp 记录", string.IsNullOrEmpty(_vb.exportedTempName) ? "未导出" : _vb.exportedTempName);
+       // 导出记录：上次导出用的类名。预制体改名后它仍是旧名，UpdateName 据此定位要改哪个旧脚本
+       UIViewBehaviour viewBehaviour = (UIViewBehaviour)target;
+       EditorGUILayout.LabelField("Exported Base", string.IsNullOrEmpty(viewBehaviour.exportedBaseName) ? "not exported" : viewBehaviour.exportedBaseName);
+       EditorGUILayout.LabelField("Exported Temp", string.IsNullOrEmpty(viewBehaviour.exportedTempName) ? "not exported" : viewBehaviour.exportedTempName);
        EditorGUILayout.Space(4);
 
        GUILayout.BeginHorizontal();
@@ -57,10 +57,8 @@ namespace NRFramework
            string className = Path.GetFileNameWithoutExtension(subPath);
            string subSavePath = Path.Combine(Path.GetDirectoryName(subPath), className + "_Temp.cs");
            string savePath = Path.GetFullPath(Path.Combine(Application.dataPath, EditorSetting.Instance.generatedTempUIRootDir, subSavePath));
-           string assetPath = "Assets" + savePath.Substring(Application.dataPath.Length).Replace("\\", "/");
 
-           string guid = AssetDatabase.AssetPathToGUID(assetPath);
-           if (!string.IsNullOrEmpty(guid))
+           if (File.Exists(savePath))
            {
                bool confirm = EditorUtility.DisplayDialog(
                    "覆盖确认",
@@ -111,7 +109,6 @@ namespace NRFramework
        GUILayout.EndHorizontal();
    }
 
-
       private void LocateUIBaseCode()
       {
           string prefabPath = GetPrefabPath();
@@ -141,11 +138,9 @@ namespace NRFramework
 
           string assetPath = "Assets" + savePath.Substring(Application.dataPath.Length).Replace("\\", "/");
 
-          // 用 GUID 查找，不触发编译
-          string guid = AssetDatabase.AssetPathToGUID(assetPath);
-          if (string.IsNullOrEmpty(guid))
+          if (!File.Exists(savePath))
           {
-              Debug.LogWarning("文件不存在，请先 ExportTemp：" + assetPath);
+              Debug.LogWarning("文件不存在，请先 ExportBase：" + assetPath);
               return;
           }
 
@@ -453,7 +448,7 @@ namespace NRFramework
             string newPath = dir + "/" + newName + ".prefab";
 
             // 目标名已存在 → 冲突，交给用户手动处理，不覆盖
-            if (!string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(newPath)))
+            if (AssetDatabase.LoadAssetAtPath<GameObject>(newPath) != null)
             {
                 EditorUtility.DisplayDialog("改名冲突",
                     "预制体名带空格，需要改成 “" + newName + "”，但同目录已存在同名预制体。\n请先手动处理后再导出。", "知道了");
@@ -534,7 +529,6 @@ namespace NRFramework
             content = content.Replace("${UnbindComps}", (!string.IsNullOrEmpty(unbindEventsStr) ? "\r" : string.Empty) + unbindCompsStr + "\r\t");
 
             UIEditorUtility.GenerateCode(savePath, content);
-
             RecordExportedName("m_ExportedBaseName", className + "Base");   // 记录 Base 类名，供改名后定位
 
             Debug.Log("Export success!");
@@ -588,7 +582,6 @@ namespace NRFramework
             content = content.Trim();
 
             UIEditorUtility.GenerateCode(savePath, content);
-
             RecordExportedName("m_ExportedTempName", className + "_Temp");   // 记录 Temp 类名，供改名后定位
 
             Debug.Log("Export success!");
@@ -598,11 +591,11 @@ namespace NRFramework
         private void RecordExportedName(string propName, string value)
         {
             var sp = serializedObject.FindProperty(propName);
-            if (sp == null) return;
+            if (sp == null) { return; }
+
             sp.stringValue = value;
             serializedObject.ApplyModifiedProperties();
             EditorUtility.SetDirty(target);
-            AssetDatabase.SaveAssets();
         }
 
         // 改名后：把记录里的旧 Base 脚本改名（文件名+类名）成当前预制体对应的新名，业务代码保留
@@ -654,13 +647,16 @@ namespace NRFramework
             string oldAssetPath = "Assets" + oldFull.Substring(Application.dataPath.Length).Replace("\\", "/");
             string newAssetPath = "Assets" + newFull.Substring(Application.dataPath.Length).Replace("\\", "/");
 
-            if (string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(oldAssetPath)))
-            { EditorUtility.DisplayDialog("刷新失败", "找不到旧的 " + tag + " 脚本（记录名与实际对不上，可能已手动改过）：\n" + oldAssetPath, "知道了"); return; }
-            if (!string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(newAssetPath)))
+            // 存在性一律看磁盘：AssetPathToGUID(path) 默认是 IncludeRecentlyDeletedAssets，
+            // 刚删掉的脚本照样返回 GUID，拿它判断会误报“目标名已存在”
+            if (!File.Exists(oldFull))
+            { EditorUtility.DisplayDialog("刷新失败", "找不到旧的 " + tag + " 脚本：\n" + oldAssetPath, "知道了"); return; }
+            if (File.Exists(newFull))
             { EditorUtility.DisplayDialog("刷新失败", tag + " 目标名已存在，请先处理冲突：\n" + newAssetPath, "知道了"); return; }
 
             if (!EditorUtility.DisplayDialog("刷新 " + tag + " 脚本名",
-                tag + " 脚本将改名并同步类名（手写业务代码保留）：\n\n" + oldClassName + "  →  " + newClassName, "确定", "取消"))
+                tag + " 脚本将改名并同步类名（手写业务代码保留）：\n\n" + oldClassName + "  →  " + newClassName + "\n\n" +
+                "工程里引用到旧类名的 .cs 也会一并换成新名。", "确定", "取消"))
                 return;
 
             string err = AssetDatabase.RenameAsset(oldAssetPath, newClassName);
@@ -668,16 +664,31 @@ namespace NRFramework
 
             // 关键：改名与改内容之间不要 Refresh —— 否则 .cs 改动可能触发编译/domain reload 打断执行，
             // 造成“文件名已改、内容里类名没改成”，反而编译报错。集中到最后刷新一次。
-            string content = File.ReadAllText(newFull);
-            foreach (var r in replaces)
-                content = Regex.Replace(content, "\\b" + Regex.Escape(r.from) + "\\b", r.to);
-            File.WriteAllText(newFull, content, Encoding.UTF8);
+            // 范围是整个 Assets：只改被改名那个文件的话，继承它的 Temp、以及业务里 OpenUI<Xxx_Temp>() 这类
+            // 引用全会变成找不到类型。
+            ReplaceClassNameInProject(replaces);
 
-            onSuccess?.Invoke();   // 更新记录（在刷新前完成）
+            onSuccess?.Invoke();   // 更新记录
 
             AssetDatabase.SaveAssets();
             AssetDatabase.Refresh();   // 最后统一刷新，触发编译（此时文件名与类名已一致）
             Debug.Log("[UI导出] " + tag + " 脚本已刷新名字：" + oldClassName + " → " + newClassName);
+        }
+
+        // 把 Assets 下所有 .cs 里的旧类名整词换成新名
+        private void ReplaceClassNameInProject((string from, string to)[] replaces)
+        {
+            foreach (string file in Directory.GetFiles(Application.dataPath, "*.cs", SearchOption.AllDirectories))
+            {
+                string content = File.ReadAllText(file);
+                string replaced = content;
+                foreach (var r in replaces)
+                {
+                    replaced = Regex.Replace(replaced, "\\b" + Regex.Escape(r.from) + "\\b", r.to);
+                }
+
+                if (replaced != content) { File.WriteAllText(file, replaced, Encoding.UTF8); }
+            }
         }
 
         private int GetExportBaseCodeStrs(out string variantsDefineStr, out string bindCompsStr, out string bindEventsStr, out string unbindEventsStr, out string unbindCompsStr)

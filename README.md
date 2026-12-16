@@ -55,23 +55,58 @@ https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework
 ```json
 "com.nrframework.uisystem": "https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework"
 ```
-指定版本用 tag：`…NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.4.0`
+指定版本用 tag：`…NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.5.0`
 
 > **前提**：本机装了 **Git**（UPM 拉 git 包依赖系统 git，没装会报 `Cannot find git`）。资源加载默认走编辑器 AssetDatabase 即可跑，**YooAsset 是可选项**，上线 / 打包前再按需接（见「换资源加载器」）。
 >
 
 
 ## 🧩 一 环境配置
+
+### 菜单在哪
+
+所有入口都在菜单栏顶层的 **`NRFramework`** 下，按接入顺序从上往下排，**都是一级菜单、点一下就到**：
+
+| | 菜单项 | 做什么 |
+|---|---|---|
+| 1 | **生成 EditorSetting** | 建 / 定位路径配置（代码导出路径、预制体路径） |
+| 2 | **生成 UILayerConfig** | 建默认 12 层的层级配置 |
+| 3 | **生成 GGame** | 把启动预制体拷到 `Assets/Resources/` |
+| 4 | **打开 UI 编辑器** | UI 管理器主窗口 |
+| 5 | **整理框架文件** | 从老位置搬运生成物，1.4.x 升上来时用一次 |
+
+> 1.5.0 之前这些命令散在 `Tools ▸ NRFramework` 下，且菜单名里带了 `Assets/Resources` —— Unity 把 `/` 当子菜单分隔符，于是被拆成好几级，点一个命令要往右翻两层。现在落点只在弹窗里说明，菜单名里不出现路径。
+
 - **引入UPM包以后会自动生成EditorSetting在你的Assts路径下**
 - **Generated Base UI Root Dir**（代码导出 base 路径配置）
 - **Generated Temp UI Root Dir**（代码导出 Temp 路径配置）
 - **UI Prefab Root Dir**（存放 UI 预制体路径）
 > 📸 ![打开UI编辑器](Assets/Image/环境配置pro_1.png)
 
+### 框架在你工程里落的文件
+
+`EditorSetting.asset` 的所在目录就是框架的落脚点（默认 `Assets/NRFramework/`），其余生成物都挂在它下面。
+**把整个目录挪到别处也不会失联** —— 框架按 `EditorSetting.asset` 的实际位置推算，不认死路径。
+
+| 文件 | 位置 | 是什么 |
+|---|---|---|
+| `EditorSetting.asset` | `Assets/NRFramework/` | 路径配置，首次用到时自动生成 |
+| `UIConfig.json` | `Assets/NRFramework/` | UI 管理器的主数据：层级 / 序号 / 备注 / 跳转ID |
+| `path_config.json` | `Assets/NRFramework/` | 扫描路径设置 |
+| `UIPath.cs` | `Assets/NRFramework/` | 生成的 `UIPathConstants` 常量类 |
+| `UILayerConfig.asset` | `Assets/NRFramework/Resources/` | 层级配置，**必须在某个 `Resources/` 下**（运行时 `Resources.Load` 读） |
+| `GGame.prefab` | `Assets/Resources/` | 启动预制体，同样走 `Resources.Load`（见「GGame 约定」） |
+
+前三份是**纯编辑器数据**（`File.ReadAllText` 直读，不经 `Resources.Load`），所以不放 `Resources` —— 放进去只会被原样打进包体，`UIPath.cs` 还是个脚本。
+`UILayerConfig` 确实要被运行时读，但 Unity 下**所有 `Resources` 目录是合并的**，放在框架自己的 `Resources` 子目录里 `Resources.Load("UILayerConfig")` 照样读得到，不必占用你的 `Assets/Resources`。
+
+> **从 1.4.x 升级**：老版本把这四份全写死在 `Assets/Resources/` 下。打开一次 UI 编辑器会自动搬到上表的位置（用 `MoveAsset`，GUID 和 .meta 都保住，配置不丢），也可以手动点菜单 `NRFramework ▸ 整理框架文件`。两边同名文件都存在时不会自动搬，只打警告让你自己确认留哪份。
+> 如果你给 `Assets/NRFramework/` 加过 asmdef，注意 `UIPath.cs` 会跟着进那个程序集 —— 业务代码引用不到 `UIPathConstants` 的话，把 EditorSetting 连同整个目录挪到没有 asmdef 的地方即可。
+
 ---
 ## 🧩 二 GGame配置
 - **这是直接服务于架构层级和对象UI命名,初始化需要加载GGame**
-- 菜单栏Tools->创建GGame你可以理解为这是UI框架架构起点
+- 菜单栏 `NRFramework ▸ 生成 GGame`，你可以理解为这是UI框架架构起点
 - **规则不可变**
 - **UICamera**--这是UI框架必须要的命名
 - **UICancas**--这是UI框架画板必须要的命名
@@ -81,7 +116,7 @@ https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework
 ---
 ## 🗂️ 三 层级体系配置（UILayerConfig 可配置）
 
-UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在使用方**某个 `Resources/` 目录**下、命名 `UILayerConfig.asset`。`Game.Init()` 与 UI 管理器都读它；**没配置就用内置默认 12 层**（与原框架完全一致，老工程无痛升级）。
+UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在**某个 `Resources/` 目录**下、命名 `UILayerConfig.asset`（一键生成会放到 `Assets/NRFramework/Resources/`）。`Game.Init()` 与 UI 管理器都读它；**没配置就用内置默认 12 层**（与原框架完全一致，老工程无痛升级）。**全工程只能有一份** —— 两份并存时运行时和编辑器各挑一份，层级会对不上。
 
 ### 约定（重要）
 - `layers` 的**顺序 = 层级从低到高，下标就是「层级 id」**。业务里的 `uiRoots[id]`、生成的 `xxx_UIlayer` 常量都用这个下标。
@@ -89,7 +124,7 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在使用方**某
 - 每层字段：`name`（英文层名，不带下划线）/ `startOrder` / `endOrder` / `displayName`（编辑器里显示的中文名）/ `color`（编辑器色条 / chip 颜色）。
 
 ### 怎么配
-1. **一键生成（推荐）**：菜单 `Tools ▸ NRFramework ▸ 创建 UILayerConfig`，自动在 `Assets/Resources/` 下生成一份**带默认 12 层**的 `UILayerConfig.asset`（已存在则不覆盖）。
+1. **一键生成（推荐）**：菜单 `NRFramework ▸ 生成 UILayerConfig`，自动在 **`Assets/NRFramework/Resources/`**（即 `EditorSetting.asset` 同目录下的 `Resources` 子目录）生成一份**带默认 12 层**的 `UILayerConfig.asset`。工程里**任何位置**已有一份就不再创建 —— 两份并存时运行时和编辑器各挑一份，表现是「Inspector 里改了层级，运行起来没生效」。
 2. 选中它，在 Inspector 里按需增 / 减 / 改层。（也可手动 `Assets ▸ Create ▸ NRFramework ▸ UILayerConfig` 建一份空的，再点右上角「⋮ ▸ 填入默认 12 层」。）
 3. 增 / 减层建议**在末尾操作**（下标稳定，不会打乱已有界面的层级 id 和已生成常量）；改完到 UI 管理器点「🔄 刷新层级」同步。
 > 📸 ![打开UI编辑器](Assets/Image/层级体系配置.png)
@@ -127,7 +162,7 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在使用方**某
 一个可视化面板：**扫描所有 UI 预制体 → 配层级 → 生成路径常量**，并对每个界面做**批次/内存/RaycastTarget 体检**，帮你日常管理和优化 UI。
 
 ### 打开
-菜单栏 **Tools ▸ UI管理器**。首次打开会自动加载已存配置(或自动扫描)。
+菜单栏 **NRFramework ▸ 打开 UI 编辑器**。首次打开会自动加载已存配置(或自动扫描)。
 
 > 📸 ![打开UI编辑器](Assets/Image/打开UI编辑器.png)
 
@@ -315,7 +350,7 @@ ID、脚本类名、备注、路径都能**鼠标划选 Ctrl+C**；搜索框按 
 ### 九、生成路径常量
 核对好层级后：
 1. 点底部 **保存配置**(浮层提示已保存；有未保存改动时标题会显示 `UI管理器 *`)。
-2. 点 **生成路径常量** → 生成 `Assets/Resources/UIPath.cs`(`UIPathConstants` 类)。
+2. 点 **生成路径常量** → 生成 `Assets/NRFramework/UIPath.cs`(`UIPathConstants` 类)。
    - **会先做重名校验**：若有同名预制体(会导致常量类编译报错)，弹窗列出并中止，先改名再生成。
    - **先执行 1 再执行 2**。
 
@@ -397,7 +432,7 @@ public readonly struct UIInfo
 **除这三个名字外，GGame 随便改** —— 往里拖加载/进度条界面、改布局、加子物体、别人扩展结构，都不影响框架。
 
 **GGame 不随包**（归你项目维护），但框架给了**一键生成**。引入本包后你项目里得有一份 `Assets/Resources/GGame.prefab`，否则启动 `Resources.Load("GGame")` 找不到、UI 起不来。步骤：
-1. **一键生成**：菜单 `Tools ▸ NRFramework ▸ 创建 GGame`，自动把包内模板拷到你项目的 `Assets/Resources/GGame.prefab`。
+1. **一键生成**：菜单 `NRFramework ▸ 生成 GGame`，自动把包内模板拷到你项目的 `Assets/Resources/GGame.prefab`。
 2. **改成你要的**：往生成出来的 GGame 里拖加载 / 进度条界面、改布局、加子物体 —— 它是你自己的资源，随便改。
 3. **守住三个名字**（见上表）：`GGame` / `UICanvas` / `UICamera` 不能改，其余随便。
 4. 将来接入 **YooAsset** 后，可改由 YooAsset 按地址加载。
@@ -708,7 +743,7 @@ Game.Instance.Init();
 
 ## 🚀 快速开始
 
-> **接入前置（各做一次）**：菜单 `Tools ▸ NRFramework` 一键生成两份开箱资源到 `Assets/Resources/` —— **创建 GGame**（启动预制体，含 UICanvas / UICamera，见「GGame 约定」）+ **创建 UILayerConfig**（层级配置，默认 12 层，见「层级体系」）。都是你自己的资源、可随便改。
+> **接入前置（各做一次）**：菜单 `NRFramework` 下一键生成两份开箱资源 —— **生成 GGame**（启动预制体，含 UICanvas / UICamera，到 `Assets/Resources/`，见「GGame 约定」）+ **生成 UILayerConfig**（层级配置，默认 12 层，到 `Assets/NRFramework/Resources/`，见「层级体系」）。都是你自己的资源、可随便改。
 
 ### 1. 初始化框架（启动时调一次）
 ```csharp
@@ -923,6 +958,11 @@ if (IsPanelOpened<Pnl_Main_Temp>()) { /* ... */ }
   - **ExportBase---ExportTemp** 一键导出代码base  一件导出代码temp （会根据editorsetting 自动生成路径代码配置，可以不需要手动）
   - **FindBase---FindTemp** 查找代码
   - **UpdateBaseName---UpdateTempName** 如果你的预制体改名字了，那么需要更新脚本名字
+  - 按钮上方的 **Exported Base / Exported Temp** 是导出记录（上次导出用的类名），UpdateName 据此定位要改哪个旧脚本。
+
+> **Inspector 里的中文说明**：`UIPanelBehaviour` 的字段名和枚举值都是纯英文（和代码里的标识符一致，方便直接搜）。
+> 要看中文解释点面板右上角的 **「?」** 小按钮，会展开全部字段的说明（含每个枚举值的含义），再点收起；
+> 悬停在字段名上看 tooltip 也是同一句话。
 > 📸 ![打开UI编辑器](Assets/Image/展示.png)
 ### 第 4 步：写面板逻辑类（继承 Base）
 ```csharp

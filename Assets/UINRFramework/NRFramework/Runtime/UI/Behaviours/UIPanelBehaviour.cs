@@ -8,61 +8,66 @@ namespace NRFramework
 {
     // 下面各枚举成员上的 [InspectorName] 只影响 Inspector 里的显示文案，不影响序列化
     //（Unity 枚举按 int 值存盘），改文案不会让已有 prefab 的配置丢失。
+    //
+    // 写的是【和 C# 标识符一模一样的英文】，不是多余的：不加这个属性 Unity 会自动"美化"成
+    // "Half Alpha Black" 这种带空格的形式，和代码里的 UIPanelBgShowType.HalfAlphaBlack 对不上，
+    // 想按 Inspector 上看到的名字去代码里搜就搜不到。
+    // 中文解释不写在这里（中英混排一长串很难看），统一放到 Inspector 顶部「?」按钮展开的说明里。
 
     public enum UIPanelType
     {
-        [InspectorName("Underlay 底层界面")] Underlay,
-        [InspectorName("Overlay 覆盖层")] Overlay,
-        [InspectorName("Window 窗口")] Window,
-        [InspectorName("ModalWindow 模态窗口")] ModalWindow,
-        [InspectorName("Float 浮窗")] Float,
-        [InspectorName("System 系统级")] System,
-        [InspectorName("Custom 自定义")] Custom,
+        [InspectorName("Underlay")] Underlay,
+        [InspectorName("Overlay")] Overlay,
+        [InspectorName("Window")] Window,
+        [InspectorName("ModalWindow")] ModalWindow,
+        [InspectorName("Float")] Float,
+        [InspectorName("System")] System,
+        [InspectorName("Custom")] Custom,
     }
 
     public enum UIPanelBgShowType
     {
-        [InspectorName("Alpha 全透明(只挡点击)")] Alpha,
-        [InspectorName("HalfAlphaBlack 半透明黑")] HalfAlphaBlack,
-        [InspectorName("CustomColor 自定义颜色")] CustomColor,
+        [InspectorName("Alpha")] Alpha,
+        [InspectorName("HalfAlphaBlack")] HalfAlphaBlack,
+        [InspectorName("CustomColor")] CustomColor,
         /* CustomTexture, BlurryScreenshot */
     }
 
     public enum UIPanelBgClickEventType
     {
-        [InspectorName("PassThrough 穿透到下层")] PassThrough,
-        [InspectorName("DontRespond 吃掉点击但不响应")] DontRespond,
-        [InspectorName("CloseSelf 关闭自身")] CloseSelf,
-        [InspectorName("DestroySelf 销毁自身")] DestroySelf,
-        [InspectorName("Custom 自定义(回调 OnBackgroundClicked)")] Custom,
+        [InspectorName("PassThrough")] PassThrough,
+        [InspectorName("DontRespond")] DontRespond,
+        [InspectorName("CloseSelf")] CloseSelf,
+        [InspectorName("DestroySelf")] DestroySelf,
+        [InspectorName("Custom")] Custom,
     }
 
     public enum UIPanelGetFocusType
     {
-        [InspectorName("DontGet 从不获取焦点")] DontGet,
-        [InspectorName("Get 独占焦点(下方面板全部失焦)")] Get,
-        [InspectorName("GetWithOthers 与上方面板共享焦点")] GetWithOthers,
+        [InspectorName("DontGet")] DontGet,
+        [InspectorName("Get")] Get,
+        [InspectorName("GetWithOthers")] GetWithOthers,
     }
 
     public enum UIPanelEscPressEventType
     {
-        [InspectorName("DontCheck 不参与返回键检测")] DontCheck,
-        [InspectorName("DontRespond 参与检测但不响应(吃掉返回键)")] DontRespond,
-        [InspectorName("CloseSelf 关闭自身")] CloseSelf,
-        [InspectorName("DestroySelf 销毁自身")] DestroySelf,
-        [InspectorName("Custom 自定义(回调 OnEscButtonPressed)")] Custom,
+        [InspectorName("DontCheck")] DontCheck,
+        [InspectorName("DontRespond")] DontRespond,
+        [InspectorName("CloseSelf")] CloseSelf,
+        [InspectorName("DestroySelf")] DestroySelf,
+        [InspectorName("Custom")] Custom,
     }
 
     public enum UIPanelOpenAnimPlayMode
     {
-        [InspectorName("AutoPlay 用 Animator 播放 open")] AutoPlay,
-        [InspectorName("ControlBySelf 由界面自己控制(重写方法)")] ControlBySelf,
+        [InspectorName("AutoPlay")] AutoPlay,
+        [InspectorName("ControlBySelf")] ControlBySelf,
     }
 
     public enum UIPanelCloseAnimPlayMode
     {
-        [InspectorName("AutoPlay 用 Animator 播放 close")] AutoPlay,
-        [InspectorName("ControlBySelf 由界面自己控制(重写方法)")] ControlBySelf,
+        [InspectorName("AutoPlay")] AutoPlay,
+        [InspectorName("ControlBySelf")] ControlBySelf,
     }
 
     public class UIPanelBehaviour : UIViewBehaviour

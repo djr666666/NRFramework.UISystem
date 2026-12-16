@@ -1,4 +1,4 @@
-using System.Collections;
+﻿using System.Collections;
 using NRFramework;
 using UnityEngine;
 
@@ -15,11 +15,11 @@ using UnityEngine;
 /// 3. 运行，点一下 Game 窗口让它获得焦点，按主键盘 1~5 跑单个用例，按 0 依次跑完全部
 /// 4. 看 Console 里每个用例结尾的【通过】/【失败】
 ///
-/// 用例里写死了 Ui_TEST_1_Temp，换成自己的面板改 kPanelId 即可。
+/// 用例里写死了 Ui_TEST_12121_Temp，换成自己的面板改 kPanelId 即可。
 /// </summary>
 public class UIAsyncTimingTest : MonoBehaviour
 {
-    private const string kPanelId = nameof(Ui_TEST_1_Temp);
+    private const string kPanelId = nameof(Ui_TEST_12121_Temp);
 
     [Tooltip("要和 DelayUIResLoader 的延迟帧数保持一致或更大，用来决定每步等多久")]
     public int delayFrames = 5;
@@ -65,14 +65,14 @@ public class UIAsyncTimingTest : MonoBehaviour
 
         UIPanel opened = null;
         bool called = false;
-        Main.OpenUI_Local<Ui_TEST_1_Temp>((p) => { opened = p; called = true; });
+        Main.OpenUI_Local<Ui_TEST_12121_Temp>((p) => { opened = p; called = true; });
 
         yield return WaitFrames(delayFrames + 3);
         Check("打开回调已触发且拿到实例", called && opened != null);
         Check("面板在 panelDict 里", Root.ExistPanel(kPanelId));
         Check("场景里只有 1 个面板实例", CountPanelObjects() == 1);
 
-        Main.CloseUI_Local<Ui_TEST_1_Temp>();
+        Main.CloseUI_Local<Ui_TEST_12121_Temp>();
         yield return WaitFrames(3);
         Check("面板已从 panelDict 移除", !Root.ExistPanel(kPanelId));
         Check("panelStateDict 占位已清", !Root.panelStateDict.ContainsKey(kPanelId));
@@ -87,13 +87,13 @@ public class UIAsyncTimingTest : MonoBehaviour
 
         bool called = false;
         UIPanel opened = null;
-        Main.OpenUI_Local<Ui_TEST_1_Temp>((p) => { opened = p; called = true; });
+        Main.OpenUI_Local<Ui_TEST_12121_Temp>((p) => { opened = p; called = true; });
 
         yield return WaitFrames(1);
         Check("此刻状态是 Loading（说明确实在异步加载）",
             Root.panelStateDict.TryGetValue(kPanelId, out UIPanelState st) && st == UIPanelState.Loading);
 
-        Main.CloseUI_Local<Ui_TEST_1_Temp>();
+        Main.CloseUI_Local<Ui_TEST_12121_Temp>();
         yield return WaitFrames(delayFrames + 5);
 
         Check("打开回调已触发", called);
@@ -112,11 +112,11 @@ public class UIAsyncTimingTest : MonoBehaviour
 
         bool called1 = false, called2 = false;
         UIPanel opened1 = null, opened2 = null;
-        Main.OpenUI_Local<Ui_TEST_1_Temp>((p) => { opened1 = p; called1 = true; });
+        Main.OpenUI_Local<Ui_TEST_12121_Temp>((p) => { opened1 = p; called1 = true; });
 
         yield return WaitFrames(1);
-        Main.CloseUI_Local<Ui_TEST_1_Temp>();
-        Main.OpenUI_Local<Ui_TEST_1_Temp>((p) => { opened2 = p; called2 = true; });
+        Main.CloseUI_Local<Ui_TEST_12121_Temp>();
+        Main.OpenUI_Local<Ui_TEST_12121_Temp>((p) => { opened2 = p; called2 = true; });
 
         yield return WaitFrames(delayFrames * 2 + 6);
 
@@ -134,8 +134,8 @@ public class UIAsyncTimingTest : MonoBehaviour
 
         bool called1 = false, called2 = false;
         UIPanel opened1 = null, opened2 = null;
-        Main.OpenUI_Local<Ui_TEST_1_Temp>((p) => { opened1 = p; called1 = true; });
-        Main.OpenUI_Local<Ui_TEST_1_Temp>((p) => { opened2 = p; called2 = true; });
+        Main.OpenUI_Local<Ui_TEST_12121_Temp>((p) => { opened1 = p; called1 = true; });
+        Main.OpenUI_Local<Ui_TEST_12121_Temp>((p) => { opened2 = p; called2 = true; });
 
         yield return WaitFrames(delayFrames + 5);
 
@@ -152,7 +152,7 @@ public class UIAsyncTimingTest : MonoBehaviour
 
         bool called = false;
         UIPanel opened = null;
-        Main.OpenUI_Local<Ui_TEST_1_Temp>((p) => { opened = p; called = true; });
+        Main.OpenUI_Local<Ui_TEST_12121_Temp>((p) => { opened = p; called = true; });
 
         yield return WaitFrames(1);
         Root.DestroyPanel(kPanelId);

@@ -36,7 +36,7 @@ namespace NRFramework
             {
                 // 漏建 GGame 是最常见的接入错误。给明确指引，别让它烂在 Instantiate(null) 的隐晦报错里。
                 Debug.LogError($"[NRFramework] 启动失败：Resources 里找不到启动预制体 \"{Config.GGame}\"。\n" +
-                               $"请先用菜单【Tools ▸ NRFramework ▸ 创建 GGame】生成一份到 Assets/Resources/{Config.GGame}.prefab 再启动（见 README「GGame 约定」）。");
+                               $"请先用菜单【NRFramework ▸ 生成 GGame】生成一份到 Assets/Resources/{Config.GGame}.prefab 再启动（见 README「GGame 约定」）。");
                 return;
             }
 

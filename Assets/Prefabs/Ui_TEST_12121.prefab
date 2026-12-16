@@ -33,7 +33,6 @@ RectTransform:
   m_Children:
   - {fileID: 408407041773551572}
   m_Father: {fileID: 408407042060100199}
-  m_RootOrder: 1
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
   m_AnchorMin: {x: 0.5, y: 0.5}
   m_AnchorMax: {x: 0.5, y: 0.5}
@@ -153,7 +152,6 @@ RectTransform:
   m_ConstrainProportionsScale: 0
   m_Children: []
   m_Father: {fileID: 408407042060100199}
-  m_RootOrder: 2
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
   m_AnchorMin: {x: 0.5, y: 0.5}
   m_AnchorMax: {x: 0.5, y: 0.5}
@@ -229,7 +227,6 @@ RectTransform:
   m_ConstrainProportionsScale: 0
   m_Children: []
   m_Father: {fileID: 408407040342763650}
-  m_RootOrder: 0
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
   m_AnchorMin: {x: 0, y: 0}
   m_AnchorMax: {x: 1, y: 1}
@@ -309,7 +306,6 @@ RectTransform:
   m_ConstrainProportionsScale: 0
   m_Children: []
   m_Father: {fileID: 408407042060100199}
-  m_RootOrder: 3
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
   m_AnchorMin: {x: 0.5, y: 0.5}
   m_AnchorMax: {x: 0.5, y: 0.5}
@@ -370,7 +366,7 @@ GameObject:
   - component: {fileID: 408407042060100197}
   - component: {fileID: 7549767429761713358}
   m_Layer: 5
-  m_Name: Ui_TEST_1
+  m_Name: Ui_TEST_12121
   m_TagString: Untagged
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
@@ -393,7 +389,6 @@ RectTransform:
   - {fileID: 408407041481959526}
   - {fileID: 408407041794007863}
   m_Father: {fileID: 0}
-  m_RootOrder: 0
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
   m_AnchorMin: {x: 0, y: 0}
   m_AnchorMax: {x: 1, y: 1}
@@ -430,8 +425,8 @@ MonoBehaviour:
   - m_Target: {fileID: 408407041794007848}
     m_ComponentList:
     - {fileID: 408407041794007862}
-  m_ExportedBaseName: 
-  m_ExportedTempName: 
+  m_ExportedBaseName: Ui_TEST_12121Base
+  m_ExportedTempName: Ui_TEST_12121_Temp
   m_PanelType: 0
   m_HasBg: 1
   m_BgShowType: 0
@@ -440,8 +435,8 @@ MonoBehaviour:
   m_GetFocusType: 1
   m_EscPressEventType: 1
   m_Thickness: 0
-  m_OpenAnimPlayMode: 0
-  m_CloseAnimPlayMode: 0
+  m_OpenAnimPlayMode: 1
+  m_CloseAnimPlayMode: 1
 --- !u!1 &2356818993374022936
 GameObject:
   m_ObjectHideFlags: 0
@@ -473,7 +468,6 @@ RectTransform:
   m_ConstrainProportionsScale: 0
   m_Children: []
   m_Father: {fileID: 408407042060100199}
-  m_RootOrder: 0
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
   m_AnchorMin: {x: 0.5, y: 0.5}
   m_AnchorMax: {x: 0.5, y: 0.5}

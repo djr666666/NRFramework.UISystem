@@ -13,6 +13,6 @@ MonoBehaviour:
   m_Name: EditorSetting
   m_EditorClassIdentifier: 
   enableOpElementHierarchy: 1
-  generatedBaseUIRootDir: Project/Scripts/Gui/UIPanelBase
-  generatedTempUIRootDir: Project/Scripts/Gui/UIPanel
-  uiPrefabRootDir: Project/Prefabs/Gui
+  generatedBaseUIRootDir: Project/Scripts/Prefabs
+  generatedTempUIRootDir: Project/Scripts/Prefabs
+  uiPrefabRootDir: Prefabs

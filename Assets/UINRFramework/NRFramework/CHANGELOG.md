@@ -2,6 +2,62 @@
 
 本文件记录每个版本的变化。版本号规则遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.5.0] - 2026-12-16
+
+### 变更
+
+框架的生成物不再散落在使用方的 `Assets/Resources/` 里，统一挂到 `EditorSetting.asset` 所在目录（默认 `Assets/NRFramework/`）：
+
+| 文件 | 旧位置 | 新位置 |
+|---|---|---|
+| `UIConfig.json` | `Assets/Resources/` | `Assets/NRFramework/` |
+| `path_config.json` | `Assets/Resources/` | `Assets/NRFramework/` |
+| `UIPath.cs` | `Assets/Resources/` | `Assets/NRFramework/` |
+| `UILayerConfig.asset` | `Assets/Resources/` | `Assets/NRFramework/Resources/` |
+| `GGame.prefab` | `Assets/Resources/` | **不变** |
+
+前三份是纯编辑器数据（`File.ReadAllText` 直读，不经 `Resources.Load`），放在 `Resources` 下只会被原样打进包体，`UIPath.cs` 还是个脚本。`UILayerConfig` 确实要被运行时 `Resources.Load` 读，所以它不能离开 `Resources`，只是挪进框架自己的 `Resources` 子目录 —— Unity 下所有 `Resources` 目录是合并的，`Resources.Load("UILayerConfig")` 照常读到，**运行时代码一行没动**。
+
+- 路径改为跟着 `EditorSetting.asset` 的**实际位置**推算（`EditorSetting.RootDir` / `ResourcesDir`），不再写死。整个 `NRFramework` 目录挪到别处也不会失联。
+- **老工程自动迁移**：打开一次 UI 编辑器就把老位置的四份文件搬过来，用 `AssetDatabase.MoveAsset` 保住 GUID 和 .meta，配置不丢。也可手动点菜单 `NRFramework ▸ 整理框架文件`。两边同名文件都存在时不自动搬，只打警告让人确认留哪份。
+
+### 菜单重排
+
+所有入口收到**顶层 `NRFramework` 菜单**下，按使用顺序排成一列：
+
+| | 菜单项 | 原位置 |
+|---|---|---|
+| 1 | `生成 EditorSetting` | `NRFramework ▸ EditorSetting` |
+| 2 | `生成 UILayerConfig` | `Tools ▸ NRFramework ▸ 创建 UILayerConfig（默认 12 层，到 Assets ▸ Resources)` |
+| 3 | `生成 GGame` | `Tools ▸ NRFramework ▸ 创建 GGame（拷到 Assets ▸ Resources)` |
+| 4 | `打开 UI 编辑器` | `Tools ▸ UI管理器` |
+| 5 | `整理框架文件` | `Tools ▸ NRFramework ▸ 整理框架文件（搬到 EditorSetting 同目录)` |
+
+**顺带修掉一个一直没人注意的坑**：菜单名里写了 `Assets/Resources`，而 Unity 把 `MenuItem` 路径里的 `/` 当子菜单分隔符，于是 `创建 GGame（拷到 Assets/Resources）` 被拆成了 `创建 GGame（拷到 Assets` ▸ `Resources)` 两级 —— 点一个命令要往右翻两层菜单。落点改到弹窗里说明，菜单名里不再出现路径。
+
+- `生成 EditorSetting` 现在会 Ping 并选中资产（`Instance` 本就是「没有就建一份」），顺便去掉了每次点击都打一行 `Application.dataPath` 的遗留调试日志。
+
+### UIPanelBehaviour Inspector
+
+- **字段名和枚举值改回纯英文**，和 C# 标识符一模一样 —— 对着 Inspector 就能直接去代码里搜。原先是 `UIPanelType 面板类型`、`DontRespond 参与检测但不响应(吃掉返回键)` 这种中英混排，十来行排下来又长又乱，值还经常被面板宽度截断。
+- 中文解释收进顶部标题行右侧的 **「?」按钮**，点开展示全部字段的中文说明（含每个枚举值的含义），再点收起。展开状态记在 `EditorPrefs` 里，不用每次重新点开。鼠标悬停字段名看 tooltip 也能拿到同一句话。
+- `Animator 状态` 这一行同样改为英文（`Ready (AutoPlay available)` / `None (needs enabled Animator + Controller)`）。
+
+### 导出 / 改名
+
+- `Exported Base` / `Exported Temp` 两行记录的标签改为英文，与其它字段一致。
+- **`UpdateBaseName` / `UpdateTempName` 改完名必定编译报错**：原先只改被改名的那个文件，继承它的 `Xxx_Temp`（`: XxxBase`）和业务里写死的 `OpenUI_Local<Xxx_Temp>()` 全部变成「找不到类型」，得自己满工程去找着改。现在改名会把 `Assets` 下所有 `.cs` 里的旧类名整词替换成新名，一次改干净。
+- **`AssetDatabase.AssetPathToGUID(path)` 不能用来判断文件存不存在**：它从 2020.2 起默认带 `IncludeRecentlyDeletedAssets`，刚删掉的资源照样返回 GUID。三处误判一并改成看磁盘 ——
+  - 改名时误报「目标名已存在，请先处理冲突」，而 Project 窗口里根本没有那个文件；
+  - 删掉 Temp 脚本后重新 `ExportTemp`，仍然弹「已存在，覆盖后手写代码将丢失」；
+  - 删掉 `GGame.prefab` 后点「生成 GGame」，提示「已经有了，不重复创建」，重建不了。
+- `FindBase` 找不到文件时提示的是「请先 ExportTemp」，改成 `ExportBase`。
+
+### 修复
+
+- `EditorSetting.Instance` 只认死路径 `Assets/NRFramework/EditorSetting.asset`，使用方把目录挪走后会当成「没有配置」再建一份新的，原来配好的代码导出路径、预制体路径全部失效。现在找不到就全工程搜一份。
+- 「创建 UILayerConfig」只检查目标路径存不存在，老工程那份在 `Assets/Resources/` 下时会再建一份。**两份 `UILayerConfig` 并存时，运行时 `Resources.Load` 和编辑器侧的 `FindAssets` 各挑各的**，表现为「Inspector 里改了层级，运行起来没生效」，排查起来毫无头绪。现在改为全工程查重并定位到已有的那份。
+
 ## [1.4.0] - 2026-12-12
 
 ### 变更（不兼容，需要改调用处）

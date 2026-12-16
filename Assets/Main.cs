@@ -11,7 +11,7 @@ public class Main : MonoBehaviour
     }
     void Start()
     {
-       OpenUI_Local<Ui_TEST_1_Temp>();
+       OpenUI_Local<Ui_TEST_12121_Temp>();
     }
 
     // ========== 按类型开（代码里知道要开哪个界面）==========
