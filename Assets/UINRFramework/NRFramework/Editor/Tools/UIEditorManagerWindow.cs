@@ -453,11 +453,14 @@ public class UIEditorManagerWindow : EditorWindow
     private static string UI_CONFIG_FILE => EditorSetting.RootDir + "/UIConfig.json";
     private static string UI_PATH_CONSTANTS_FILE => EditorSetting.RootDir + "/UIPath.cs"; // 常量文件路径
 
-    // 当前配置格式版本。读到比这个小的文件就迁移一次，迁移完按新版本存回去。
+    // 排序迁移和待确认状态分开判断，升级 v3 时不能重排已有界面。
     //   0 → 1：只有废弃字段 sortOrder、没有 order 的老配置
     //   1 → 2：层级默认区间加宽（世界层 200、其余 500），v1 时代发出去的号全都落在新区间之外，必须重排
     //   2 → 3：序号改成全自动推导，v2 的文件里可能留着手填造成的空洞，读进来重排一次收干净
-    private const int kConfigVersion = 3;
+    private const int kAutoOrderVersion = 3;
+    //   3 → 4：保存后仍保留待确认状态。旧版按“已保存即已确认”显示。
+    private const int kPendingLayerVersion = 4;
+    private const int kConfigVersion = kPendingLayerVersion;
     // 跳转ID 的起始号。只增不减，删界面也不回收 —— 否则删掉当前最大号后会把同一个号发第二遍。
     private const int kFirstJumpId = 10000;
     private const int kDefaultCsvReservedRows = 3;  // 前 3 行留给表头(鲁班的 ##var/##type/##comment)
@@ -468,8 +471,12 @@ public class UIEditorManagerWindow : EditorWindow
     {
         var window = GetWindow<UIEditorManagerWindow>("UI管理器");
         window.minSize = new Vector2(1200, 700); // 增加宽度以适应更长的路径
-        window.LoadConfig(); // 打开时自动加载配置
+        window.QueueDiscovery(); // 已打开时也检查新增，不重新加载 JSON 覆盖未保存的编辑
     }
+
+    private bool _canDiscover;
+    private bool _discoveryQueued;
+    private bool _projectChanged;
 
     void OnEnable()
     {
@@ -489,21 +496,35 @@ public class UIEditorManagerWindow : EditorWindow
 
         LoadExportPrefs();
 
-        // 如果已有数据，加载UI配置，否则扫描
-        if (File.Exists(UI_CONFIG_FILE))
-        {
-            LoadConfig();
-        }
-        else
-        {
-            ScanUIComponents();
-        }
+        _canDiscover = !File.Exists(UI_CONFIG_FILE) || LoadConfig();
+        QueueDiscovery();
+    }
+
+    // OnEnable、OnFocus 和菜单入口可能在同一帧触发。合并为一次，在窗口就绪后再显示提示。
+    void QueueDiscovery()
+    {
+        if (!_canDiscover || _discoveryQueued) return;
+        _discoveryQueued = true;
+        EditorApplication.delayCall += DiscoverNewPanels;
+    }
+
+    void OnDisable()
+    {
+        EditorApplication.delayCall -= DiscoverNewPanels;
+        _discoveryQueued = false;
+    }
+
+    void OnProjectChange()
+    {
+        _projectChanged = true;
     }
 
     // 在 Inspector 里直接改了 UIPanelBehaviour 的 Thickness，窗口重新拿到焦点时回读一次。
     // 预制体永远是厚度的权威来源，json 里那份只是镜像。
     void OnFocus()
     {
+        if (_discoveryQueued) return; // 刚加载配置时已回读厚度
+        if (_projectChanged) QueueDiscovery();
         if (allUIItems == null || allUIItems.Count == 0) { return; }
 
         if (SyncThicknessFromPrefabs())
@@ -526,7 +547,7 @@ public class UIEditorManagerWindow : EditorWindow
         if (_dirty)
         {
             if (EditorUtility.DisplayDialog("有未保存的改动",
-                "你修改了层级/激活状态但还没保存，是否保存？", "保存", "不保存"))
+                "UI 列表或配置有改动，是否保存？未确认的界面会保留在待确认区。", "保存", "不保存"))
             {
                 SaveConfig();
             }
@@ -590,9 +611,17 @@ public class UIEditorManagerWindow : EditorWindow
     {
         if (File.Exists(PATH_CONFIG_FILE))
         {
-            string json = File.ReadAllText(PATH_CONFIG_FILE);
-            UIPathConfig config = JsonUtility.FromJson<UIPathConfig>(json);
-            customScanPaths = config.uiScanPaths ?? new List<string>();
+            try
+            {
+                string json = File.ReadAllText(PATH_CONFIG_FILE);
+                UIPathConfig config = JsonUtility.FromJson<UIPathConfig>(json);
+                customScanPaths = config?.uiScanPaths ?? new List<string>();
+            }
+            catch (Exception e)
+            {
+                customScanPaths = new List<string>();
+                Debug.LogWarning($"[UI管理器] 扫描路径读取失败，将尝试使用 UIConfig 中的路径：{e.Message}");
+            }
         }
         else
         {
@@ -699,8 +728,7 @@ public class UIEditorManagerWindow : EditorWindow
     {
         EditorGUILayout.BeginHorizontal(ToolbarRowStyle, GUILayout.Height(kToolbarHeight));
 
-        // 扫描按钮"🔍 扫描"
-        if (GUILayout.Button(UnityIconsEx.SearchContent("扫描"), ToolbarBtnStyle, GUILayout.Width(120), GUILayout.Height(kToolbarHeight)))
+        if (GUILayout.Button(UnityIconsEx.SearchContent("完整扫描"), ToolbarBtnStyle, GUILayout.Width(120), GUILayout.Height(kToolbarHeight)))
         {
             ScanUIComponents();
         }
@@ -708,7 +736,11 @@ public class UIEditorManagerWindow : EditorWindow
         // 加载配置按钮"📂 加载配置"
         if (GUILayout.Button(UnityIconsEx.FolderContent("加载配置"), ToolbarBtnStyle, GUILayout.Width(120), GUILayout.Height(kToolbarHeight)))
         {
-            LoadConfig(true);   // 手动点 → 浮层反馈
+            if (LoadConfig(true))
+            {
+                _canDiscover = true;
+                QueueDiscovery();
+            }
         }
 
         // 刷新层级按钮"🔄 刷新层级"：改了 UILayerConfig(SO) 后点这个，面板/分组按最新层级重排(手动，不自动跟)
@@ -836,6 +868,7 @@ public class UIEditorManagerWindow : EditorWindow
         if (GUILayout.Button("保存路径设置", GUILayout.Height(25)))
         {
             SavePathConfig();
+            QueueDiscovery();
             EditorUtility.DisplayDialog("保存成功", "扫描路径设置已保存", "确定");
         }
 
@@ -843,6 +876,7 @@ public class UIEditorManagerWindow : EditorWindow
         {
             customScanPaths = new List<string> { "Assets/Project/Prefabs/GUI" };  //自己配置
             SavePathConfig();
+            QueueDiscovery();
         }
         EditorGUILayout.EndHorizontal();
 
@@ -918,16 +952,13 @@ public class UIEditorManagerWindow : EditorWindow
 
         if (allUIItems.Count == 0)
         {
-            EditorGUILayout.HelpBox("未找到UI预制体，请点击【扫描】按钮", MessageType.Info);
+            EditorGUILayout.HelpBox("未找到 UI 预制体，请检查扫描路径和根节点的 UIPanelBehaviour。", MessageType.Info);
         }
         else
         {
             // —— 顶部"待确认层级"区：自动识别、还没人工确认的 UI 单独放这，样式明显区别于真实层级 ——
-            var pending = new List<UIItem>();
-            foreach (var kv in layerItems)
-                foreach (var it in kv.Value)
-                    if (!it.layerConfirmed) pending.Add(it);
-            DrawPendingSection(pending);   // 常驻显示(空时也在，兼作"记得点扫描"的引导)
+            // 待确认区独立于正式分组的筛选，避免提示有新增却被当前层级过滤掉。
+            DrawPendingSection(allUIItems.Where(it => !it.layerConfirmed).ToList());
 
             // 遍历所有预定义的层级，确保每个层级都显示
             foreach (var layer in allLayers.OrderBy(l => l))
@@ -1244,7 +1275,7 @@ public class UIEditorManagerWindow : EditorWindow
         else
         {
             //宽度 = 估(52) + 实(46)，没体检过的行也占住同样的两列，右边的内存/射线才不会左右跳
-            GUILayout.Label(new GUIContent("未测", "点【扫描】做静态体检"), RowStatStyle,
+            GUILayout.Label(new GUIContent("未测", "点【完整扫描】做静态体检"), RowStatStyle,
                 GUILayout.Width(98), GUILayout.Height(kRowCtrlHeight));
         }
 
@@ -1419,7 +1450,6 @@ public class UIEditorManagerWindow : EditorWindow
     }
 
     // 顶部"待确认层级"独立模块：常驻、高标题、大字，带边框，和下面层级明显分开。
-    // 有待确认=橙色警示；无=平静绿 + 引导语(养成"新增预制体就点扫描"的习惯)。
     void DrawPendingSection(List<UIItem> pending)
     {
         bool has = pending.Count > 0;
@@ -1441,7 +1471,7 @@ public class UIEditorManagerWindow : EditorWindow
 
         string title = has ? $"⚠  待确认层级（{pending.Count}）" : "✓  待确认层级（0）";
         string sub = has ? "自动识别的层级，请核对后点 ✓ 或改下拉确认"
-                         : "新增了 UI 预制体？点上方【扫描】，新识别的会出现在这里";
+                         : "打开时自动检查新增界面。需要更新全部体检数据时，点【完整扫描】";
         GUI.Label(new Rect(head.x + 36, head.y + 4, head.width - 44, 20), title, titleStyle);
         Color sc0 = GUI.contentColor; GUI.contentColor = new Color(1f, 1f, 1f, 0.75f);
         GUI.Label(new Rect(head.x + 36, head.y + 22, head.width - 44, 18), sub, subStyle);
@@ -1534,158 +1564,160 @@ public class UIEditorManagerWindow : EditorWindow
         EditorGUILayout.EndHorizontal();
     }
 
+    IEnumerable<string> FindPrefabGuids()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string folder in customScanPaths)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) continue;
+            string path = folder.Replace('\\', '/').TrimEnd('/');
+            if (!AssetDatabase.IsValidFolder(path)) continue;
+            foreach (string guid in AssetDatabase.FindAssets("t:Prefab", new[] { path }))
+                if (seen.Add(guid)) yield return guid;
+        }
+    }
+
+    // 自动检查和完整扫描共用运行时的根节点规则。挂错位置的提示留给手动扫描。
+    static UIPanelBehaviour LoadPanel(string path, bool warn)
+    {
+        var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+        if (prefab == null) return null;
+
+        var panel = prefab.GetComponent<UIPanelBehaviour>();
+        if (panel == null)
+        {
+            if (warn && prefab.GetComponentInChildren<UIPanelBehaviour>(true) != null)
+                Debug.LogWarning($"[NRFramework] {path} 的 UIPanelBehaviour 必须挂在根节点上，已跳过。");
+            return null;
+        }
+        return prefab.GetComponentInChildren<RectTransform>(true) != null ? panel : null;
+    }
+
+    UIItem CreatePendingItem(string guid, string path, UIPanelBehaviour panel)
+    {
+        ComputeFolderPaths(path, out string folder, out string fullFolder);
+        var item = new UIItem
+        {
+            guid = guid,
+            prefabPath = path,
+            prefabName = Path.GetFileNameWithoutExtension(path),
+            folderPath = folder,
+            fullFolderPath = fullFolder,
+            uiLayer = DetectUILayer(panel.gameObject, path),
+            thickness = Mathf.Max(0, panel.thickness),
+            order = kUnassignedOrder,
+            layerConfirmed = false
+        };
+        AnalyzeUIStat(item, panel.gameObject);
+        return item;
+    }
+
+    void DiscoverNewPanels()
+    {
+        _discoveryQueued = false;
+        if (!_canDiscover) return;
+        _projectChanged = false;
+
+        // 只追加。改名按 GUID 排除，旧配置缺 GUID 或原路径重建时由完整扫描协调。
+        var knownGuids = new HashSet<string>(allUIItems.Select(i => i.guid), StringComparer.OrdinalIgnoreCase);
+        var knownPaths = new HashSet<string>(allUIItems.Select(i => i.prefabPath), StringComparer.OrdinalIgnoreCase);
+        var added = new List<UIItem>();
+        foreach (string guid in FindPrefabGuids())
+        {
+            if (knownGuids.Contains(guid)) continue;
+            string path = AssetDatabase.GUIDToAssetPath(guid);
+            if (string.IsNullOrEmpty(path) || knownPaths.Contains(path)) continue;
+
+            try
+            {
+                var panel = LoadPanel(path, false);
+                if (panel != null) added.Add(CreatePendingItem(guid, path, panel));
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"[UI管理器] 已跳过无法检查的预制体 {path}：{e.Message}");
+            }
+        }
+        if (added.Count == 0) return;
+
+        allUIItems.AddRange(added);
+        AssignPendingOrders();
+        AssignMissingJumpIds();
+        scrollPosition.y = 0;
+        FilterUIItems();
+        ShowNotification(new GUIContent($"发现 {added.Count} 个新的 UI 预制体，已加入待确认层级"));
+    }
+
     void ScanUIComponents()
     {
-        // 保存当前的UIItems以便合并
-        List<UIItem> existingItems = new List<UIItem>(allUIItems);
+        var scannedItems = new List<UIItem>();
+        var guids = FindPrefabGuids().ToList();
+        if (guids.Count == 0 && allUIItems.Count > 0 &&
+            !EditorUtility.DisplayDialog("未找到预制体", "扫描路径下没有预制体。继续会清空并保存 UI 列表。", "清空", "取消"))
+            return;
+        var scannedGuids = new HashSet<string>(guids, StringComparer.OrdinalIgnoreCase);
+        int newCount = 0;
 
-        // 清空临时数据
-        List<UIItem> scannedItems = new List<UIItem>();
-        layerItems.Clear();
-        layerFoldoutStates.Clear();
-
-        // 初始化所有层级
-        InitializeAllLayers();
-
-        List<string> allPrefabPaths = new List<string>();
-
-        // 1. 扫描所有自定义路径
-        foreach (string scanPath in customScanPaths)
+        // 老预制体改名后，原路径可能被另一个新预制体占用。同一份配置不能按 GUID 和路径各匹配一次。
+        var existingItemsByGuid = new Dictionary<string, UIItem>(StringComparer.OrdinalIgnoreCase);
+        var existingItemsByPath = new Dictionary<string, UIItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in allUIItems)
         {
-            if (!Directory.Exists(scanPath)) continue;
-
-            string[] guids = AssetDatabase.FindAssets("t:Prefab", new[] { scanPath });
-            foreach (string guid in guids)
+            if (scannedGuids.Contains(item.guid))
             {
-                string path = AssetDatabase.GUIDToAssetPath(guid);
-                if (!allPrefabPaths.Contains(path))
-                    allPrefabPaths.Add(path);
+                if (!existingItemsByGuid.ContainsKey(item.guid)) existingItemsByGuid.Add(item.guid, item);
+            }
+            else if (!string.IsNullOrEmpty(item.prefabPath) && !existingItemsByPath.ContainsKey(item.prefabPath))
+            {
+                existingItemsByPath.Add(item.prefabPath, item);
             }
         }
 
-        // 2. 创建字典存储现有配置（按GUID和路径）
-        // 防重复键：配置里若存在重复 guid/path，ToDictionary 会直接抛异常导致扫描崩溃，这里保留先出现的
-        Dictionary<string, UIItem> existingItemsByGuid = new Dictionary<string, UIItem>();
-        Dictionary<string, UIItem> existingItemsByPath = new Dictionary<string, UIItem>();
-        foreach (var _it in existingItems)
-        {
-            if (!string.IsNullOrEmpty(_it.guid) && !existingItemsByGuid.ContainsKey(_it.guid)) existingItemsByGuid[_it.guid] = _it;
-            if (!string.IsNullOrEmpty(_it.prefabPath) && !existingItemsByPath.ContainsKey(_it.prefabPath)) existingItemsByPath[_it.prefabPath] = _it;
-        }
-
-        // 3. 处理每个预制体（带进度条）
-        int _scanTotal = allPrefabPaths.Count;
-        int _scanIdx = 0;
         try
         {
-        foreach (string path in allPrefabPaths)
-        {
-            _scanIdx++;
-            EditorUtility.DisplayProgressBar("扫描 UI 预制体",
-                $"({_scanIdx}/{_scanTotal})  {Path.GetFileName(path)}",
-                _scanTotal == 0 ? 1f : (float)_scanIdx / _scanTotal);
-
-            GameObject prefab = AssetDatabase.LoadAssetAtPath<GameObject>(path);
-            if (prefab == null) continue;
-
-            // 只认【根节点】上的 UIPanelBehaviour —— 运行时 UIView.CreateAsync 取的就是根节点。
-            // 这里若用 GetComponentInChildren，挂在子节点上的预制体会进列表、还能配序号和厚度，
-            // 但运行时根本创建不出面板，等于配了个永远不生效的界面。
-            UIPanelBehaviour uIPanelBehaviour = prefab.GetComponent<UIPanelBehaviour>();
-            if (uIPanelBehaviour == null)
+            for (int i = 0; i < guids.Count; i++)
             {
-                //挂错位置（子节点上有、根节点没有）是个容易找半天的坑，单独提示一下
-                if (prefab.GetComponentInChildren<UIPanelBehaviour>(true) != null)
+                string guid = guids[i];
+                string path = AssetDatabase.GUIDToAssetPath(guid);
+                EditorUtility.DisplayProgressBar("扫描 UI 预制体",
+                    $"({i + 1}/{guids.Count})  {Path.GetFileName(path)}", (i + 1f) / guids.Count);
+
+                var panel = LoadPanel(path, true);
+                if (panel == null) continue;
+
+                if (existingItemsByGuid.TryGetValue(guid, out var item) ||
+                    existingItemsByPath.TryGetValue(path, out item))
                 {
-                    Debug.LogWarning($"[NRFramework] 预制体 \"{path}\" 的 UIPanelBehaviour 挂在子节点上，" +
-                                     $"必须挂在根节点才会被框架识别。该预制体已跳过，不进 UI 列表。");
+                    // 同步路径后再分析，确保纹理依赖取自改名后的预制体。
+                    item.guid = guid;
+                    item.prefabPath = path;
+                    item.prefabName = Path.GetFileNameWithoutExtension(path);
+                    ComputeFolderPaths(path, out item.folderPath, out item.fullFolderPath);
+                    AnalyzeUIStat(item, panel.gameObject);
                 }
-                continue;
-            }
-            RectTransform rectTransform = prefab.GetComponentInChildren<RectTransform>(true);
-            if (rectTransform == null) continue;
-
-            // 获取预制体GUID
-            string guid = AssetDatabase.AssetPathToGUID(path);
-
-            // 检查是否已存在配置
-            UIItem existingItem = null;
-            if (existingItemsByGuid.TryGetValue(guid, out existingItem) ||
-                existingItemsByPath.TryGetValue(path, out existingItem))
-            {
-                // 使用现有配置（保留层级、激活状态等设置）
-                AnalyzeUIStat(existingItem, prefab);   // 刷新静态体检
-                // 改名/移动后 GUID 不变、但 path/name 变了：同步过来，避免残留旧名旧路径（层级/激活/排序/确认等用户设置保留）
-                existingItem.guid = guid;
-                existingItem.prefabPath = path;
-                existingItem.prefabName = Path.GetFileNameWithoutExtension(path);
-                ComputeFolderPaths(path, out string _fp, out string _ffp);
-                existingItem.folderPath = _fp;
-                existingItem.fullFolderPath = _ffp;
-                scannedItems.Add(existingItem);
-                AddItemToLayer(existingItem);
-                continue;
-            }
-
-            // 获取文件夹信息（GUI下的相对路径）
-            string folderPath = Path.GetDirectoryName(path).Replace("Assets/Project/Prefabs/GUI", "");
-            string guiRelativeFolderPath = folderPath;
-
-            // 尝试提取GUI下的相对路径
-            string[] pathParts = folderPath.Split('/');
-            for (int i = 0; i < pathParts.Length; i++)
-            {
-                if (pathParts[i].Equals("GUI", System.StringComparison.OrdinalIgnoreCase))
+                else
                 {
-                    // 找到GUI目录，提取其后面的部分
-                    guiRelativeFolderPath = string.Join("/", pathParts.Skip(i));
-                    break;
+                    item = CreatePendingItem(guid, path, panel);
+                    newCount++;
                 }
+                scannedItems.Add(item);
             }
-
-            // 创建新的UI项
-            UIItem item = new UIItem
-            {
-                guid = guid,
-                prefabPath = path,
-                prefabName = Path.GetFileNameWithoutExtension(path),
-                folderPath = guiRelativeFolderPath,      // GUI下的相对路径
-                fullFolderPath = folderPath,             // 完整文件夹路径
-                // 新发现的UI默认使用normalRoot层级
-                uiLayer = DetectUILayer(prefab, path),
-                sortOrder = 0,
-                order = kUnassignedOrder,   // 占位，扫描结束后由 NormalizeAfterLoad 统一发号
-                layerConfirmed = false   // 自动识别的，进"待确认区"让用户过目
-            };
-
-            // DetectUILayer 猜不中时已回落到默认层(见其结尾 UILayers.DefaultIndex)，这里无需再处理
-
-            AnalyzeUIStat(item, prefab);   // 静态体检
-            scannedItems.Add(item);
-            AddItemToLayer(item);
-        }
         }
         finally
         {
-            EditorUtility.ClearProgressBar();   // 保证异常也清掉进度条，不卡死编辑器
+            EditorUtility.ClearProgressBar();
         }
 
-        // 4. 更新数据
         allUIItems = scannedItems;
-
-        // 回读厚度并给新扫到的界面发序号 / 跳转ID。必须在 SaveConfig 之前，否则存出去的是 order 未发号的半成品。
-        // 这里传当前版本号：能走到扫描说明数据已经在内存里，旧配置的迁移在 LoadConfig 那边已经做过了。
+        layerItems.Clear();
+        layerFoldoutStates.Clear();
+        InitializeAllLayers();
         NormalizeAfterLoad(kConfigVersion);
-
         FilterUIItems();
-
-        int newCount = allUIItems.Count - existingItems.Count;
         Debug.Log($"扫描完成，找到 {allUIItems.Count} 个UI预制体（新发现 {newCount} 个）");
 
-        // 5. 自动保存配置
         SaveConfig();
 
-        // 6. 完成弹窗：明确告诉用户结果，避免只打log被忽略("像点了没反应")
         EditorUtility.DisplayDialog("扫描完成",
             $"共找到 {allUIItems.Count} 个 UI 预制体\n" +
             $"其中新发现 {newCount} 个\n\n" +
@@ -2304,21 +2336,26 @@ public class UIEditorManagerWindow : EditorWindow
         //必须先回读厚度：发号要按 [order, order + thickness] 占位，厚度不对就会发出重叠的号
         SyncThicknessFromPrefabs();
 
-        if (loadedConfigVersion < kConfigVersion)
+        if (loadedConfigVersion < kAutoOrderVersion)
         {
             MigrateToOrderModel();
         }
         else
         {
-            //新扫描进来的界面还是未发号状态，接在各自层的末尾
-            foreach (var it in allUIItems.Where(i => i.order == kUnassignedOrder).ToList())
-            {
-                it.order = AppendToLayerEnd(it);
-                MarkDirty();
-            }
+            AssignPendingOrders();
         }
 
         AssignMissingJumpIds();
+    }
+
+    void AssignPendingOrders()
+    {
+        foreach (var item in allUIItems)
+        {
+            if (item.order != kUnassignedOrder) continue;
+            item.order = AppendToLayerEnd(item);
+            MarkDirty();
+        }
     }
 
     // ========== 配置保存和加载 ==========
@@ -2356,42 +2393,48 @@ public class UIEditorManagerWindow : EditorWindow
         //显式 UTF-8 不带 BOM：备注是中文，靠默认编码不踏实；
         //不写 BOM 是因为 JSON 规范不允许，带了会让别的语言的 json 解析器报错
         File.WriteAllText(UI_CONFIG_FILE, json, new UTF8Encoding(false));
+        _canDiscover = true;
         AssetDatabase.Refresh();
 
         ClearDirty();   // 已保存，清掉标题的 *
         Debug.Log($"配置已保存: {UI_CONFIG_FILE}");
     }
 
-    // notify=true 时手动点按钮，弹轻量浮层反馈；自动加载(OnEnable/ShowWindow)传 false 不打扰
-    void LoadConfig(bool notify = false)
+    // 加载失败时禁止自动发现，避免把损坏的配置当成空项目。
+    bool LoadConfig(bool notify = false)
     {
         if (!File.Exists(UI_CONFIG_FILE))
         {
             Debug.LogWarning("配置文件不存在，请先扫描并保存配置");
             if (notify) ShowNotification(new GUIContent("⚠ 无配置文件，请先扫描并保存"));
-            return;
+            return false;
         }
 
         try
         {
             string json = File.ReadAllText(UI_CONFIG_FILE);
             UIConfigData config = JsonUtility.FromJson<UIConfigData>(json);
+            if (config == null || config.uiItems == null || config.uiItems.Any(it => it == null))
+                throw new InvalidDataException("UI 配置缺少有效的界面列表");
 
             // 更新数据
-            allUIItems = config.uiItems ?? new List<UIItem>();
-            customScanPaths = config.scanPaths ?? new List<string>();
+            allUIItems = config.uiItems;
+            if (config.scanPaths != null && config.scanPaths.Count > 0)
+                customScanPaths = config.scanPaths;
 
             // config.layerAutoStates 是废弃字段，读进来直接丢掉：序号现在是算出来的，不再有游标
             // 旧文件没有 nextJumpId，JsonUtility 不会赋值，字段初始化器留下的就是 kFirstJumpId。
             // 但人为把它改小于起始号也不该接受，统一夹一下。
             nextJumpId = Mathf.Max(kFirstJumpId, config.nextJumpId);
+            foreach (var item in allUIItems)
+                if (item.jumpId >= nextJumpId) nextJumpId = item.jumpId + 1;
 
             //config 里的 csvExportPath / exportFormat 是废弃字段，不读：它们改存 EditorPrefs 了
             csvReservedRows = Mathf.Max(0, config.csvReservedRows);
             csvReservedCols = Mathf.Max(0, config.csvReservedCols);
 
-            // 已存进配置的都算"已确认"(既兼容旧json无此字段，也符合"存过=你确认过")
-            foreach (var it in allUIItems) it.layerConfirmed = true;
+            if (config.configVersion < kPendingLayerVersion)
+                foreach (var it in allUIItems) it.layerConfirmed = true;
 
             // 重新分组
             layerItems.Clear();
@@ -2405,17 +2448,19 @@ public class UIEditorManagerWindow : EditorWindow
                 AddItemToLayer(item);
             }
 
-            // 厚度以预制体为准；configVersion 比当前低的旧文件在这里一次性迁移到序号模型
+            // 厚度以预制体为准；仅旧排序模型需要重新发号。
             NormalizeAfterLoad(config.configVersion);
 
             FilterUIItems();
             Debug.Log($"配置加载完成: {allUIItems.Count} 个UI项");
             if (notify) ShowNotification(new GUIContent($"✅ 已加载 {allUIItems.Count} 个 UI"));
+            return true;
         }
         catch (System.Exception e)
         {
             Debug.LogError($"加载配置失败: {e.Message}");
             if (notify) ShowNotification(new GUIContent("❌ 加载失败，详见 Console"));
+            return false;
         }
     }
     void GenerateUIPathConstants()
@@ -2817,7 +2862,7 @@ public class UIEditorManagerWindow : EditorWindow
     // ========== 跳转ID 表 ==========
     //
     // 这一页不存任何东西，每帧直接读 allUIItems 画出来，所以切过来永远是最新的，
-    // 不需要「刷新」按钮。要让新加的预制体进表，去 UI 页扫描一次。
+    // 直接读取自动发现或完整扫描后的 UI 列表。
 
     void DrawExportPage()
     {
@@ -2861,7 +2906,7 @@ public class UIEditorManagerWindow : EditorWindow
         {
             GUILayout.Space(8);
             GUILayout.Label(rows.Count == 0
-                ? "还没有界面。先到 UI 页点「扫描UI预制体」。"
+                ? "还没有激活的界面。请到 UI 页检查扫描路径和激活状态。"
                 : "没有匹配的界面。", ExportSubStyle);
         }
         for (int i = 0; i < shown.Count; i++)

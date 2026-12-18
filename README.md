@@ -49,13 +49,15 @@
 
 Unity 菜单 `Window ▸ Package Manager` → 左上 `+` → `Add package from git URL...` → 粘贴：
 ```
-https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework
+https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.6.0
 ```
 或直接在你项目的 `Packages/manifest.json` 的 `dependencies` 里加一行：
 ```json
-"com.nrframework.uisystem": "https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework"
+"com.nrframework.uisystem": "https://github.com/djr666666/NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.6.0"
 ```
-指定版本用 tag：`…NRFramework.UISystem.git?path=/Assets/UINRFramework/NRFramework#v1.5.0`
+**已安装的项目升级到 v1.6.0**，请将 `Packages/manifest.json` 中已有的 `com.nrframework.uisystem` 地址替换为上面的完整 URL，保存后回到 Unity。固定旧标签的项目需要更新标签才能拉取新版。
+
+本版新增 UI 面板自动检测。团队共用 `UIConfig.json` 时建议一起升级，详见[更新日志](Assets/UINRFramework/NRFramework/CHANGELOG.md)。
 
 > **前提**：本机装了 **Git**（UPM 拉 git 包依赖系统 git，没装会报 `Cannot find git`）。资源加载默认走编辑器 AssetDatabase 即可跑，**YooAsset 是可选项**，上线 / 打包前再按需接（见「换资源加载器」）。
 >
@@ -162,7 +164,11 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在**某个 `Reso
 一个可视化面板：**扫描所有 UI 预制体 → 配层级 → 生成路径常量**，并对每个界面做**批次/内存/RaycastTarget 体检**，帮你日常管理和优化 UI。
 
 ### 打开
-菜单栏 **NRFramework ▸ 打开 UI 编辑器**。首次打开会自动加载已存配置(或自动扫描)。
+菜单栏 **NRFramework ▸ 打开 UI 编辑器**。打开窗口时自动检查扫描目录。窗口已经打开时，再点一次菜单也能检查新增，当前未保存的编辑会保留。项目资源变化后，切回窗口也会检查。
+
+有新增时会短暂提示「发现 N 个新的 UI 预制体，已加入待确认层级」。没有新增时不弹窗。自动检查按 GUID 跳过已登记的面板，只对新识别的面板做静态体检。预制体需要在扫描路径内，且根节点挂有 `UIPanelBehaviour`。
+
+自动检查只追加界面，**点「保存配置」才会写入新增项**。旧配置首次打开沿用原有的确认规则。保存为新版配置后，未确认的界面下次打开仍在待确认区。已有 v3 配置升级到 v4 时保留原来的序号和跳转 ID。
 
 > 📸 ![打开UI编辑器](Assets/Image/打开UI编辑器.png)
 
@@ -178,7 +184,7 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在**某个 `Reso
 ### 二、顶部工具栏
 | 按钮 | 作用 |
 |---|---|
-| 🔍 **扫描** | 扫描配置路径下所有带 `UIPanelBehaviour` 的预制体，自动识别层级，带进度条，完成弹窗 |
+| 🔍 **完整扫描** | 重新识别全部面板，更新改名或移动后的路径、清理已删除项、刷新静态体检，完成后自动保存配置 |
 | 📂 **加载配置** | 重新读取已存的 UIConfig（手动点会浮层提示"已加载 N 个"）|
 | 🔄 **刷新层级** | 重新读 `UILayerConfig`（改了层级配置后点它同步）；把层级被删 / 越界的界面丢回**待确认区**重认，避免生成常量时引用到不存在的层 |
 | ⚙ **设置** | 展开/收起"扫描路径设置"面板（选中时蓝底高亮）|
@@ -213,7 +219,7 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在**某个 `Reso
 ### 五、待确认区（橙色/绿色，常驻顶部）
 - **有新识别的界面时**(橙色 ⚠)：列出自动识别层级、还没人工确认的界面。
   - 点每行的绿色 **✓** 确认（层级猜对了），或**改层级下拉**（自动算确认）→ 移入正式层级分组。
-- **没有待确认时**(绿色 ✓)：显示引导语"新增了 UI 预制体？点上方【扫描】刷新识别"——提醒你加了预制体就来扫。
+- **没有待确认时**(绿色 ✓)：提示打开时会自动检查新增界面。需要重新检查全部面板时，点 **完整扫描**。
 
 > 📸 ![打开UI编辑器](Assets/Image/待确认区域.png)
 > 📸 ![打开UI编辑器](Assets/Image/待确认区域_1.png)
@@ -284,7 +290,7 @@ UI 层级是一份 **ScriptableObject**：`UILayerConfig`。放在**某个 `Reso
 
 一张只读的对照表：**第一列跳转ID，第二列脚本类名（预制体名 + `_Temp`）**，外加备注、层级和路径。
 它不存任何东西，每帧直接读当前列表，所以切过来永远是最新的，没有「刷新」按钮。
-（新加的预制体要先回 UI 页扫描一次。）
+新发现的界面会随 UI 列表一起更新。给策划导出前，请先确认层级并保存配置。
 
 **这页想说明的事只有一件：开界面有两种写法，给策划配表一律用 ID。**
 
